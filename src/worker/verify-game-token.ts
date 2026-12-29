@@ -75,6 +75,14 @@ export interface VerifyFreebuffGameTokenOptions {
   nowMs?: number
 }
 
+/** A Discord Activity user verified by the caller against Discord's `/users/@me`. */
+export interface VerifiedDiscordUser {
+  id: string
+  username: string
+  globalName?: string | null
+  avatarUrl?: string | null
+}
+
 export interface GameSessionUser {
   playerId: string
   handle: string
@@ -612,6 +620,11 @@ export function createGameSessionStore(config?: {
     async issueSession(
       input: {
         bridgeToken?: string | null
+        /**
+         * A Discord user verified through Discord's `/users/@me`. The player id, handle and
+         * display name come from Discord; the Discord name is the game name.
+         */
+        discord?: VerifiedDiscordUser | null
         handle?: string | null
         displayName?: string | null
         /**
@@ -634,7 +647,20 @@ export function createGameSessionStore(config?: {
         typeof input.bridgeToken === 'string' ? input.bridgeToken.trim() : ''
 
       let user: GameSessionUser
-      if (rawBridge) {
+      if (input.discord) {
+        // Discord Activity: one player per Discord user, named by Discord.
+        const d = input.discord
+        const handle = sanitizePlayerHandle(d.username.toLowerCase(), `discord_${d.id.slice(-4)}`)
+        const displayName = sanitizeDisplayName(d.globalName || d.username, handle)
+        user = {
+          playerId: `discord:${d.id}`,
+          handle,
+          displayName,
+          authenticated: true,
+          origin: expectedOrigin,
+          avatarUrl: d.avatarUrl ?? null,
+        }
+      } else if (rawBridge) {
         const verified = await verifyFreebuffGameToken(
           rawBridge,
           verifyOpts(expectedOrigin, override),

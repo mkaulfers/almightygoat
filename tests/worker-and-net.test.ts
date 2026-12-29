@@ -237,11 +237,29 @@ describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime P
     expect(electHost([m1, m3])).toBe('conn_b')
   })
 
-  test('Discord Activity proxy origin can mint sessions, write and get realtime tickets bound to the Discord origin', async () => {
-    const app = createWorkerApp()
-    const CLIENT_ID = '123456789012345678'
+  test('Discord Activity: server binds session to the Discord user and name; proxy origin gets writes and realtime', async () => {
+    const CLIENT_ID = '1585867497284968541'
     const SITE = 'https://95.179.178.176'
     const DISCORD_ORIGIN = `https://${CLIENT_ID}.discordsays.com`
+    const discordCalls: string[] = []
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === 'https://discord.com/api/users/@me') {
+        const auth = new Headers(init?.headers).get('authorization') ?? ''
+        discordCalls.push(auth)
+        if (auth === 'Bearer good-discord-token') {
+          return Response.json({
+            id: CLIENT_ID,
+            username: 'goatlord',
+            global_name: 'Goat Lord',
+            avatar: 'a_abcdef123456',
+          })
+        }
+        return Response.json({ message: '401: Unauthorized' }, { status: 401 })
+      }
+      return Response.json({ message: 'unexpected url' }, { status: 500 })
+    }) as typeof fetch
+    const app = createWorkerApp({ fetchImpl })
     const ticketRequests: Array<Record<string, unknown>> = []
     const env: WorkerEnv = {
       APP_ORIGIN: SITE,
@@ -269,23 +287,69 @@ describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime P
         }),
       } as unknown as DurableObjectNamespace,
     }
+    const postSession = (origin: string, body: Record<string, unknown>, token?: string) =>
+      app.fetch(
+        new Request(`${SITE}/api/session`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: origin,
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(body),
+        }),
+        env,
+      )
 
-    // 1. A Discord user opens the Activity: session is minted with the Discord name.
-    const sessRes = await app.fetch(
-      new Request(`${SITE}/api/session`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Origin: DISCORD_ORIGIN },
-        body: JSON.stringify({ handle: 'goatlord', displayName: 'Goat Lord' }),
-      }),
-      env,
-    )
+    // 0. A browser that played as a guest before (stored guest session).
+    const guestRes = await postSession(DISCORD_ORIGIN, { handle: 'guestguy', displayName: 'Guest Guy' })
+    expect(guestRes.status).toBe(200)
+    const guest = (await guestRes.json()) as { token: string }
+
+    // 1. Discord sign-in: the access token is checked with Discord, and the Discord account
+    //    decides the player id, handle and game name. Client-sent names are ignored.
+    const sessRes = await postSession(DISCORD_ORIGIN, {
+      discordAccessToken: 'good-discord-token',
+      handle: 'chosen',
+      displayName: 'Chosen Name',
+      mergeGuestToken: guest.token,
+    })
     expect(sessRes.status).toBe(200)
-    const sess = (await sessRes.json()) as { token: string; displayName: string; playerId: string }
+    const sess = (await sessRes.json()) as {
+      token: string
+      playerId: string
+      handle: string
+      displayName: string
+      authenticated: boolean
+      mergedGuest: boolean
+    }
+    expect(sess.playerId).toBe(`discord:${CLIENT_ID}`)
     expect(sess.displayName).toBe('Goat Lord')
-    expect(sess.playerId.startsWith('guest:')).toBe(true)
+    expect(sess.handle).toBe('goatlord')
+    expect(sess.authenticated).toBe(true)
+    expect(sess.mergedGuest).toBe(true)
+    expect(discordCalls).toEqual(['Bearer good-discord-token'])
     const auth = { Authorization: `Bearer ${sess.token}`, 'Content-Type': 'application/json' }
 
-    // 2. Writes through the Discord proxy are accepted; other origins are refused.
+    // 2. A Discord session cannot be renamed, even when a new token is minted.
+    const renameRes = await postSession(
+      DISCORD_ORIGIN,
+      { handle: 'hacker', displayName: 'Hacker' },
+      sess.token,
+    )
+    expect(renameRes.status).toBe(200)
+    const renamed = (await renameRes.json()) as { playerId: string; handle: string; displayName: string }
+    expect(renamed.playerId).toBe(`discord:${CLIENT_ID}`)
+    expect(renamed.handle).toBe('goatlord')
+    expect(renamed.displayName).toBe('Goat Lord')
+
+    // 3. A refused Discord token and a Discord token sent outside the Activity are rejected.
+    const badToken = await postSession(DISCORD_ORIGIN, { discordAccessToken: 'bad-discord-token' })
+    expect(badToken.status).toBe(401)
+    const wrongOrigin = await postSession(SITE, { discordAccessToken: 'good-discord-token' })
+    expect(wrongOrigin.status).toBe(403)
+
+    // 4. Writes through the Discord proxy are accepted; other origins are refused.
     const editRes = await app.fetch(
       new Request(`${SITE}/api/world/world-main/edit`, {
         method: 'POST',
@@ -304,17 +368,10 @@ describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime P
       env,
     )
     expect(otherDiscordRes.status).toBe(403)
-    const evilRes = await app.fetch(
-      new Request(`${SITE}/api/session`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
-        body: JSON.stringify({ displayName: 'Mallory' }),
-      }),
-      env,
-    )
+    const evilRes = await postSession('https://evil.example', { displayName: 'Mallory' })
     expect(evilRes.status).toBe(403)
 
-    // 3. The realtime ticket is bound to the Discord proxy origin, so the WebSocket
+    // 5. The realtime ticket is bound to the Discord proxy origin, so the WebSocket
     //    reconnects through the proxy instead of straight to the site origin.
     const tickRes = await app.fetch(
       new Request(`${SITE}/api/realtime/ticket`, {
@@ -329,9 +386,13 @@ describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime P
     expect(ticketRequests[0]!.origin).toBe(DISCORD_ORIGIN)
     expect(ticketRequests[0]!.userId).toBe(sess.playerId)
     const ticket = (await tickRes.json()) as { websocketUrl: string }
-    expect(ticket.websocketUrl.startsWith(`wss://${CLIENT_ID}.discordsays.com/.well-known/freebuff/realtime?ticket=`)).toBe(true)
+    expect(
+      ticket.websocketUrl.startsWith(
+        `wss://${CLIENT_ID}.discordsays.com/.well-known/freebuff/realtime?ticket=`,
+      ),
+    ).toBe(true)
 
-    // 4. Without a configured Discord client id the proxy origin is just another origin.
+    // 6. Without a configured Discord client id the proxy origin is just another origin.
     const noDiscord = await app.fetch(
       new Request(`${SITE}/api/realtime/ticket`, {
         method: 'POST',

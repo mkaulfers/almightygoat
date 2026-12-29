@@ -214,19 +214,26 @@ inside Discord (the URL has a `frame_id` param), `src/sdk/discord.ts` connects
 with the Discord Embedded App SDK, signs the player in with the `identify`
 scope and plays under their Discord name and avatar:
 
-- **The Discord name is the game name.** Inside Discord the name field is
-  read-only and shows the Discord display name (`global_name`, else
-  `username`). It is copied into the game identity and the guest session, so
-  other players and the leaderboards show it. The start buttons wait while
-  Discord sign-in runs, so a game never starts under an old guest name.
-  Outside Discord, guests still pick their own name.
+- **The Discord name is the game name.** After the OAuth code swap, the server
+  checks the access token with Discord (`GET /users/@me`) and issues a session
+  for `discord:<user id>` with the display name (`global_name`, else
+  `username`) and the handle taken from Discord. Inside Discord the name field
+  is read-only, the start buttons wait for sign-in, and rename requests for a
+  Discord session are ignored. Saves and leaderboard rows belong to the
+  Discord user (leaderboards show the handle derived from the Discord
+  username), and progress made as a guest in that browser moves over on the
+  first Discord sign-in. If Discord does not answer within 12 seconds or
+  sign-in fails, the game falls back to a normal guest who can pick a name.
+  Outside Discord nothing changes.
 - **Private rooms from the voice channel.** The room code comes from the
   Discord channel id, so friends in the same voice channel land in one world.
 - **Realtime through the Discord proxy.** API writes and realtime tickets from
   `https://<client id>.discordsays.com` are accepted, and tickets are bound to
   that Discord origin, so the WebSocket runs through the same proxy.
 - `POST /api/discord/token` swaps the OAuth code for an access token on the
-  server, so the client secret never reaches the browser.
+  server, so the client secret never reaches the browser. The page then posts
+  the token to `/api/session`, which accepts a Discord token only from the
+  Discord proxy origin and checks it with Discord.
 
 ### Vultr deployment
 

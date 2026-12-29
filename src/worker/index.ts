@@ -58,6 +58,47 @@ function discordActivityOrigin(request: Request, clientId: string | undefined): 
   }
 }
 
+interface DiscordProfile {
+  id: string
+  username: string
+  globalName: string | null
+  avatarUrl: string | null
+}
+
+/** Asks Discord who owns an Activity access token. Returns null when Discord refuses it. */
+async function fetchDiscordProfile(
+  accessToken: string,
+  fetchImpl: typeof fetch,
+): Promise<DiscordProfile | null> {
+  if (!accessToken || accessToken.length > 256) return null
+  try {
+    const res = await fetchImpl('https://discord.com/api/users/@me', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(8_000),
+    })
+    if (!res.ok) return null
+    const user = (await res.json()) as {
+      id?: unknown
+      username?: unknown
+      global_name?: unknown
+      avatar?: unknown
+    }
+    if (typeof user.id !== 'string' || !/^\d{5,32}$/.test(user.id)) return null
+    if (typeof user.username !== 'string' || !user.username.trim()) return null
+    const globalName =
+      typeof user.global_name === 'string' && user.global_name.trim()
+        ? user.global_name.trim()
+        : null
+    const avatarUrl =
+      typeof user.avatar === 'string' && /^[A-Za-z0-9_]+$/.test(user.avatar)
+        ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=64`
+        : null
+    return { id: user.id, username: user.username, globalName, avatarUrl }
+  } catch {
+    return null
+  }
+}
+
 /** Biggest world save the worker keeps (packed tiles for a heavily built world). */
 const MAX_SAVE_BYTES = 600_000
 const MAX_PROFILE_BYTES = 16_384
@@ -269,17 +310,32 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.post('/api/session', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as {
       bridgeToken?: string
+      /** Discord Activity OAuth access token: the server checks it with Discord. */
+      discordAccessToken?: string
       handle?: string
       displayName?: string
       /** The guest session this browser played under before signing in. */
       mergeGuestToken?: string
     }
     const expectedOrigin = resolveExpectedOrigin(c.req.raw, c.env)
+    const fetchImpl = options?.fetchImpl ?? fetch
+    // Discord Activity sign-in: the Discord account decides the player id, handle and
+    // game name. A client cannot pick another name for a Discord session.
+    let discord: DiscordProfile | null = null
+    const hasBridgeToken = typeof body.bridgeToken === 'string' && body.bridgeToken.trim().length > 0
+    if (typeof body.discordAccessToken === 'string' && body.discordAccessToken && !hasBridgeToken) {
+      if (!discordActivityOrigin(c.req.raw, c.env.DISCORD_CLIENT_ID)) {
+        return c.json({ error: 'Discord login is only accepted inside the Discord Activity.' }, 403)
+      }
+      discord = await fetchDiscordProfile(body.discordAccessToken, fetchImpl)
+      if (!discord) return c.json({ error: 'Invalid Discord access token.' }, 401)
+    }
     // A valid session token renews the same player instead of minting a new guest each load.
     const current = c.get('player')
     const issued = await sessionStore.issueSession(
       {
         bridgeToken: typeof body.bridgeToken === 'string' ? body.bridgeToken : undefined,
+        discord,
         handle: typeof body.handle === 'string' ? body.handle : undefined,
         displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
         renew: current

@@ -477,8 +477,8 @@ export class FreebuffGameSDK {
     }, ms)
   }
 
-  private async mintWorkerSession(bridgeToken?: string): Promise<void> {
-    if (typeof fetch === 'undefined') return
+  private async mintWorkerSession(bridgeToken?: string, discordAccessToken?: string): Promise<boolean> {
+    if (typeof fetch === 'undefined') return false
     const storedGuest = readStoredGuest()
     try {
       const res = await fetch('/api/session', {
@@ -490,13 +490,14 @@ export class FreebuffGameSDK {
         },
         body: JSON.stringify({
           bridgeToken,
+          discordAccessToken,
           handle: this.state.player.handle,
           displayName: this.state.player.displayName,
           // First signed-in play on a browser that played as a guest: carry that progress over.
-          mergeGuestToken: bridgeToken ? storedGuest?.token : undefined,
+          mergeGuestToken: bridgeToken || discordAccessToken ? storedGuest?.token : undefined,
         }),
       })
-      if (!res.ok) return
+      if (!res.ok) return false
       const data = (await res.json()) as {
         playerId?: string
         handle?: string
@@ -521,10 +522,23 @@ export class FreebuffGameSDK {
         // Only a guest is remembered on this device; an account comes from Freebuff each visit.
         if (data.playerId.startsWith('guest:')) writeLocalGuest(nextPlayer)
         this.emit()
+        return true
       }
+      return false
     } catch {
       // Offline / dev fallback stays playable seamlessly
+      return false
     }
+  }
+
+  /**
+   * Signs in with a Discord Activity access token. The server checks the token with
+   * Discord and takes the player id, handle and game name from the Discord account.
+   */
+  async signInWithDiscord(accessToken: string): Promise<boolean> {
+    if (this.state.player.authenticated) return false
+    const ok = await this.mintWorkerSession(undefined, accessToken)
+    return ok && this.state.player.authenticated && this.state.player.userId.startsWith('discord:')
   }
 
   async setDisplayName(name: string): Promise<void> {

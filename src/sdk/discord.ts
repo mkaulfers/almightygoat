@@ -14,7 +14,12 @@ export interface DiscordIdentity {
   avatarUrl: string | null
   /** The voice/text channel the Activity was opened in. */
   channelId: string | null
+  /** OAuth access token: the game server checks it with Discord before making a session. */
+  accessToken: string
 }
+
+/** How long the Discord handshake may take before the game falls back to a guest. */
+const CONNECT_TIMEOUT_MS = 12_000
 
 /** True when the page is loaded inside Discord (the SDK adds `frame_id` to the URL). */
 export function isInDiscordActivity(): boolean {
@@ -32,9 +37,78 @@ export function discordRoomCode(channelId: string | null | undefined): string | 
 
 let connectPromise: Promise<DiscordIdentity | null> | null = null
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      () => {
+        clearTimeout(timer)
+        resolve(null)
+      },
+    )
+  })
+}
+
+async function connectDiscordInner(clientId: string): Promise<DiscordIdentity | null> {
+  try {
+    const { DiscordSDK: SDK } = await import('@discord/embedded-app-sdk')
+    const sdk: DiscordSDK = new SDK(clientId)
+    await sdk.ready()
+
+    const { code } = await sdk.commands.authorize({
+      client_id: clientId,
+      response_type: 'code',
+      state: '',
+      prompt: 'none',
+      scope: ['identify'],
+    })
+
+    // The client secret must stay on the server, so the code is swapped there.
+    const res = await fetch('/api/discord/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    })
+    if (!res.ok) return null
+    const body = (await res.json()) as { access_token?: string }
+    if (!body.access_token) return null
+    const accessToken = body.access_token
+
+    const auth = await sdk.commands.authenticate({ access_token: accessToken })
+    const user = auth.user
+    const rawName = (user.global_name || user.username || '').trim()
+    const name = (rawName || `Goat_${user.id.slice(-4)}`).slice(0, 32)
+    const handle =
+      user.username
+        .toLowerCase()
+        .replace(/[^a-z0-9_]/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 18) || `discord_${user.id.slice(-4)}`
+    const avatarUrl = user.avatar
+      ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=64`
+      : null
+
+    return {
+      id: user.id,
+      name,
+      handle,
+      avatarUrl,
+      channelId: sdk.channelId ?? null,
+      accessToken,
+    }
+  } catch {
+    return null
+  }
+}
+
 /**
  * Connects to Discord, signs the player in with the `identify` scope and returns who they are.
- * Resolves to null outside Discord, when VITE_DISCORD_CLIENT_ID is missing, or on any failure.
+ * Resolves to null outside Discord, when VITE_DISCORD_CLIENT_ID is missing, on any failure,
+ * or when Discord does not answer within 12 seconds.
  * Set the Client ID in `.env` (see `.env.example`).
  */
 export function connectDiscord(): Promise<DiscordIdentity | null> {
@@ -43,53 +117,7 @@ export function connectDiscord(): Promise<DiscordIdentity | null> {
     if (!isInDiscordActivity()) return null
     const clientId = discordClientId()
     if (!clientId) return null
-    try {
-      const { DiscordSDK: SDK } = await import('@discord/embedded-app-sdk')
-      const sdk: DiscordSDK = new SDK(clientId)
-      await sdk.ready()
-
-      const { code } = await sdk.commands.authorize({
-        client_id: clientId,
-        response_type: 'code',
-        state: '',
-        prompt: 'none',
-        scope: ['identify'],
-      })
-
-      // The client secret must stay on the Worker, so the code is swapped there.
-      const res = await fetch('/api/discord/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code }),
-      })
-      if (!res.ok) return null
-      const body = (await res.json()) as { access_token?: string }
-      if (!body.access_token) return null
-
-      const auth = await sdk.commands.authenticate({ access_token: body.access_token })
-      const user = auth.user
-      const rawName = (user.global_name || user.username || '').trim()
-      const name = (rawName || `Goat_${user.id.slice(-4)}`).slice(0, 18)
-      const handle =
-        user.username
-          .toLowerCase()
-          .replace(/[^a-z0-9_]/g, '_')
-          .replace(/^_+|_+$/g, '')
-          .slice(0, 18) || `discord_${user.id.slice(-4)}`
-      const avatarUrl = user.avatar
-        ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=64`
-        : null
-
-      return {
-        id: user.id,
-        name,
-        handle,
-        avatarUrl,
-        channelId: sdk.channelId ?? null,
-      }
-    } catch {
-      return null
-    }
+    return withTimeout(connectDiscordInner(clientId), CONNECT_TIMEOUT_MS)
   })()
   return connectPromise
 }

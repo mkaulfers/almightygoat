@@ -132,11 +132,10 @@ export function App() {
 
   const [sdkState, setSdkState] = useState<BridgeInitState>(() => gameSdk.getState())
   const [discordUser, setDiscordUser] = useState<DiscordIdentity | null>(null)
-  const discordNameRef = useRef<string | null>(null)
   // Inside a Discord Activity the game name is always the Discord name; there is no name choice.
   const [inDiscord] = useState(() => isInDiscordActivity())
-  const [discordStatus, setDiscordStatus] = useState<'connecting' | 'ready' | 'failed'>(() =>
-    isInDiscordActivity() ? 'connecting' : 'ready',
+  const [discordStatus, setDiscordStatus] = useState<'idle' | 'connecting' | 'ready' | 'failed'>(() =>
+    isInDiscordActivity() ? 'connecting' : 'idle',
   )
   const [started, setStarted] = useState(false)
   const [panel, setPanel] = useState<ActivePanel>(null)
@@ -225,23 +224,21 @@ export function App() {
         gameSdk.track('invite_joined', { room: st.params.room })
       }
     })
-    // Inside a Discord Activity: sign in with Discord and play under that name.
+    // Inside a Discord Activity: sign in with Discord. The server checks the Discord
+    // token and takes the player id, handle and game name from the Discord account.
     void connectDiscord().then(async (du) => {
       if (!du) {
         if (isInDiscordActivity()) setDiscordStatus('failed')
         return
       }
-      setDiscordUser(du)
-      discordNameRef.current = du.name
-      if (!gameSdk.getState().player.authenticated) {
-        await gameSdk.setDisplayName(du.name)
+      const ok = await gameSdk.signInWithDiscord(du.accessToken)
+      if (!ok) {
+        setDiscordStatus('failed')
+        return
       }
-      // The running game shows the current Discord name, even on a Freebuff account.
-      engineRef.current?.setIdentity(
-        gameSdk.getState().player.userId,
-        gameSdk.getState().player.handle,
-        du.name,
-      )
+      setDiscordUser(du)
+      const st = gameSdk.getState()
+      engineRef.current?.setIdentity(st.player.userId, st.player.handle, st.player.displayName)
       setDiscordStatus('ready')
     })
     return () => {
@@ -249,21 +246,15 @@ export function App() {
     }
   }, [])
 
-  // Keep the running world's player in step with the identity (e.g. a late Freebuff sign-in).
+  // Keep the running world's player in step with the identity (e.g. a late Discord or Freebuff sign-in).
   useEffect(() => {
     if (!sdkState.ready || !engineRef.current) return
     engineRef.current.setIdentity(
       sdkState.player.userId,
       sdkState.player.handle,
-      discordUser?.name ?? sdkState.player.displayName,
+      sdkState.player.displayName,
     )
-  }, [
-    sdkState.ready,
-    sdkState.player.userId,
-    sdkState.player.handle,
-    sdkState.player.displayName,
-    discordUser?.name,
-  ])
+  }, [sdkState.ready, sdkState.player.userId, sdkState.player.handle, sdkState.player.displayName])
 
   const openCraftingPanel = useCallback((st: StationType) => {
     if (engineRef.current) {
@@ -291,7 +282,7 @@ export function App() {
         mode: opts.mode,
         playerId: st.player.userId,
         handle: st.player.handle,
-        displayName: discordNameRef.current ?? st.player.displayName,
+        displayName: st.player.displayName,
         includeBots: opts.includeBots,
         callbacks: {
           onTileDiff: (diff) => mpRef.current?.queueTileDiff(diff),
@@ -855,15 +846,12 @@ export function App() {
     }
   }
 
-  // In Discord the name field stays locked to the Discord name. While the sign-in is
-  // running, the start buttons wait so no game starts under an old guest name.
-  const discordPending = inDiscord && discordUser === null && discordStatus === 'connecting'
-  const titleNameFromDiscord = inDiscord || discordUser !== null
-  const titleName =
-    discordUser?.name ??
-    (discordPending
-      ? 'Signing in…'
-      : sdkState.player.displayName)
+  // In Discord the name stays locked to the Discord account. While sign-in runs the start
+  // buttons wait, so a game never starts under an old guest name. If Discord sign-in
+  // fails or times out, the game falls back to a normal guest who can pick a name.
+  const discordPending = discordStatus === 'connecting'
+  const titleNameFromDiscord = inDiscord && discordStatus !== 'failed'
+  const titleName = discordPending ? 'Signing in…' : sdkState.player.displayName
 
   return (
     <div style={{ width: '100vw', height: '100vh', position: 'relative', overflow: 'hidden' }}>
