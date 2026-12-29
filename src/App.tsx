@@ -218,6 +218,9 @@ export function App() {
       typeof window !== 'undefined' &&
       Boolean(window.matchMedia?.('(pointer: coarse)').matches)
     setIsTouch(coarse)
+    // Back from the Discord website sign-in (/api/discord/callback): take the session token
+    // out of the URL fragment at once, before any request can stall.
+    const sessionToken = takeDiscordSessionToken()
     const unsub = gameSdk.subscribe(setSdkState)
     void gameSdk.init().then(async (st) => {
       if (engineRef.current) {
@@ -230,9 +233,7 @@ export function App() {
       if (st.params.room) {
         gameSdk.track('invite_joined', { room: st.params.room })
       }
-      // Back from the Discord website sign-in (/api/discord/callback): the session token is in
-      // the URL fragment. Adopt it as this browser's session; the Discord name stays locked.
-      const sessionToken = takeDiscordSessionToken()
+      // Adopt the Discord session as this browser's session; the Discord name stays locked.
       if (sessionToken && !st.player.authenticated) {
         const ok = await gameSdk.adoptSessionToken(sessionToken)
         const next = gameSdk.getState()
@@ -910,7 +911,7 @@ export function App() {
           nameFromDiscord={titleNameFromDiscord}
           avatarUrl={discordUser?.avatarUrl ?? null}
           discordLoginUrl={
-            !inDiscord && !sdkState.player.authenticated && discordClientId()
+            !inDiscord && !sdkState.inIframe && !sdkState.player.authenticated && discordClientId()
               ? '/api/discord/login'
               : undefined
           }

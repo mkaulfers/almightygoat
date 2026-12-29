@@ -224,7 +224,8 @@ scope and plays under their Discord name and avatar:
   username), and progress made as a guest in that browser moves over on the
   first Discord sign-in. If Discord does not answer within 12 seconds or
   sign-in fails, the game falls back to a normal guest who can pick a name.
-  Outside Discord nothing changes.
+  Outside Discord the game works as before, plus the optional **Sign in with
+  Discord** link described below.
 - **Private rooms from the voice channel.** The room code comes from the
   Discord channel id, so friends in the same voice channel land in one world.
 - **Realtime through the Discord proxy.** API writes and realtime tickets from
@@ -240,22 +241,27 @@ scope and plays under their Discord name and avatar:
 Redirecting to the site root does not add the app to a server and does not
 sign anyone in. Use the redirect routes instead:
 
-- `GET /api/discord/login` sends the browser to Discord with the `identify`
-  and `applications.commands` scopes, `integration_type=0` (guild install)
-  and `prompt=consent`, plus a random `state` in an HttpOnly `SameSite=Lax`
-  cookie (`discord_oauth_state`). Discord shows the server picker and adds
-  the app to the chosen server; `applications.commands` is the install an
-  Activity needs, and it adds the app without a bot member in the member
-  list.
+- `GET /api/discord/login` sends the browser to Discord with the `identify`,
+  `applications.commands` and `bot` scopes, `integration_type=0` (guild
+  install) and `prompt=consent`, plus a random `state` in an HttpOnly
+  `SameSite=Lax` cookie (`discord_oauth_state`). Discord shows the server
+  picker and adds the app's bot user to the chosen server.
+  `applications.commands` is the install an Activity needs.
 - `GET /api/discord/callback` checks `state` against the cookie, swaps the
   `code` with the same `redirect_uri`, reads `GET /users/@me`, issues a
   `discord:<id>` session and redirects to `/#discord_session=<token>`. The
-  page adopts that session through `/api/session` (Discord name locked, guest
-  progress carried over) and removes the token from the address bar.
+  page takes the token out of the URL fragment, adopts the session through
+  `/api/session` (Discord name locked, guest progress carried over once) and
+  saves it in `localStorage` (`minicraft_skyward_discord_v1`). On later visits
+  outside the Activity the page renews that saved session, so the Discord
+  name stays after a reload. When Discord refuses the saved session, the page
+  drops it and returns to a normal guest.
 
-The redirect URI `<APP_ORIGIN>/api/discord/callback` must be listed under
-**OAuth2 > Redirects** in the Discord Developer Portal. Outside Discord, the
-title screen shows a **Sign in with Discord** link to `/api/discord/login`.
+Error pages from the callback clear the `discord_oauth_state` cookie. The
+redirect URI `<APP_ORIGIN>/api/discord/callback` must be listed under
+**OAuth2 > Redirects** in the Discord Developer Portal. Outside Discord and
+outside embedded iframes, the title screen shows a **Sign in with Discord**
+link to `/api/discord/login`.
 
 ### Vultr deployment
 
@@ -287,8 +293,9 @@ redeploy (push to `main` or run `ssh vultr-docker almighty-deploy`).
    `95.179.178.176` also works if Discord accepts an IP target).
 5. Add the app to your server: open `https://95.179.178.176/api/discord/login`
    in a browser (or click **Sign in with Discord** on the title screen), pick
-   your server, and approve. You return to the game signed in with your
-   Discord name. The portal's Install Link is optional for this.
+   your server, and approve. The bot joins that server and you return to the
+   game signed in with your Discord name. The portal's Install Link is
+   optional for this.
 6. Launch the Activity from a voice channel's Activities button. The game
    opens inside Discord and each player's Discord name becomes their
    character name.

@@ -120,8 +120,9 @@ export class ProgressStore {
     // The identity can change after start: Community's sign-in arrives late, or mid-visit.
     gameSdk.subscribe((st) => {
       const id = st.player.userId
-      // Only worker sessions count (guest:… or fb:…), not the raw id Community sends first.
-      const session = id.startsWith('guest:') || id.startsWith('fb:')
+      // Only worker sessions count (guest:…, fb:… or discord:…), not the raw id Community sends first.
+      const session =
+        id.startsWith('guest:') || id.startsWith('fb:') || id.startsWith('discord:')
       if (this.owner && st.ready && session && id !== this.owner) {
         this.ready = this.adoptIdentity()
       }

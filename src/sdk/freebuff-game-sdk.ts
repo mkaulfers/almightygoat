@@ -91,6 +91,8 @@ const PARAM_KEYS: ReadonlyArray<keyof GameSyncParams> = [
 ]
 const SAFE_PARAM_RE = /^[a-zA-Z0-9_-]{1,32}$/
 const STORAGE_KEY = 'minicraft_skyward_guest_v1'
+const DISCORD_SESSION_KEY = 'minicraft_skyward_discord_v1'
+const SESSION_TOKEN_RE = /^fbs_[A-Za-z0-9_-]{20,128}$/
 
 function isTrustedOrigin(origin: string): boolean {
   try {
@@ -166,6 +168,41 @@ function writeLocalGuest(player: GamePlayerIdentity): void {
     )
   } catch {
     // Cross-origin iframes may block storage; in-memory token continues cleanly.
+  }
+}
+
+/** True inside the Discord Activity iframe (the SDK adds `frame_id` to the URL). */
+function inDiscordActivityFrame(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('frame_id')
+}
+
+/** The Discord website sign-in saved on this device, renewed on the next visit. */
+function readStoredDiscordSession(): string | null {
+  try {
+    const raw = window.localStorage.getItem(DISCORD_SESSION_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { token?: unknown }
+    return typeof parsed.token === 'string' && SESSION_TOKEN_RE.test(parsed.token)
+      ? parsed.token
+      : null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredDiscordSession(token: string): void {
+  try {
+    window.localStorage.setItem(DISCORD_SESSION_KEY, JSON.stringify({ token }))
+  } catch {
+    // Cross-origin iframes may block storage; the in-memory session continues cleanly.
+  }
+}
+
+function clearStoredDiscordSession(): void {
+  try {
+    window.localStorage.removeItem(DISCORD_SESSION_KEY)
+  } catch {
+    // Ignore storage errors.
   }
 }
 
@@ -340,8 +377,25 @@ export class FreebuffGameSDK {
       const finish = async () => {
         if (settled) return
         settled = true
-        // Signed in (Community bridge or a #fb_auth pop-out): the account. Otherwise this browser's guest.
-        await this.mintWorkerSession(this.bridgeJwt ?? this.hashToken ?? undefined)
+        // Signed in (Community bridge or a #fb_auth pop-out): the account. Outside the Discord
+        // Activity, a saved Discord website session comes next: renew it. Otherwise this
+        // browser's guest.
+        const bridged = this.bridgeJwt ?? this.hashToken ?? undefined
+        const discordToken = bridged || inDiscordActivityFrame() ? null : readStoredDiscordSession()
+        if (bridged) {
+          await this.mintWorkerSession({ bridgeToken: bridged })
+        } else if (discordToken) {
+          const restored = await this.mintWorkerSession({
+            sessionToken: discordToken,
+            mergeGuest: false,
+          })
+          if (!restored) {
+            clearStoredDiscordSession()
+            await this.mintWorkerSession()
+          }
+        } else {
+          await this.mintWorkerSession()
+        }
         this.state = { ...this.state, ready: true }
         this.emit()
         this.startTelemetryFlusher()
@@ -401,7 +455,7 @@ export class FreebuffGameSDK {
           this.emit()
           if (settled) {
             // Community answered after the 600 ms fallback started a guest session: switch to the account.
-            if (signedIn) void this.mintWorkerSession(this.bridgeJwt ?? undefined)
+            if (signedIn) void this.mintWorkerSession({ bridgeToken: this.bridgeJwt ?? undefined })
           } else {
             void finish()
           }
@@ -410,7 +464,7 @@ export class FreebuffGameSDK {
             const wasSignedIn = this.bridgeJwt !== null
             this.bridgeJwt = data.token
             if (!wasSignedIn && settled) {
-              void this.mintWorkerSession(data.token)
+              void this.mintWorkerSession({ bridgeToken: data.token })
               return
             }
             this.state = {
@@ -478,9 +532,14 @@ export class FreebuffGameSDK {
   }
 
   private async mintWorkerSession(
-    bridgeToken?: string,
-    discordAccessToken?: string,
-    authorizationToken?: string,
+    opts: {
+      bridgeToken?: string
+      discordAccessToken?: string
+      /** Existing session token to renew (Discord website sign-in). */
+      sessionToken?: string
+      /** Carry the stored guest's progress into the account (default true). */
+      mergeGuest?: boolean
+    } = {},
   ): Promise<boolean> {
     if (typeof fetch === 'undefined') return false
     const storedGuest = readStoredGuest()
@@ -490,20 +549,23 @@ export class FreebuffGameSDK {
         headers: {
           'Content-Type': 'application/json',
           // A guest renews its own session; a bridge token or an explicit session speaks for itself.
-          ...(authorizationToken
-            ? { Authorization: `Bearer ${authorizationToken}` }
-            : bridgeToken
+          ...(opts.sessionToken
+            ? { Authorization: `Bearer ${opts.sessionToken}` }
+            : opts.bridgeToken
               ? {}
               : this.getAuthHeaders()),
         },
         body: JSON.stringify({
-          bridgeToken,
-          discordAccessToken,
+          bridgeToken: opts.bridgeToken,
+          discordAccessToken: opts.discordAccessToken,
           handle: this.state.player.handle,
           displayName: this.state.player.displayName,
           // First signed-in play on a browser that played as a guest: carry that progress over.
           mergeGuestToken:
-            bridgeToken || discordAccessToken || authorizationToken ? storedGuest?.token : undefined,
+            (opts.mergeGuest ?? true) &&
+            (opts.bridgeToken || opts.discordAccessToken || opts.sessionToken)
+              ? storedGuest?.token
+              : undefined,
         }),
       })
       if (!res.ok) return false
@@ -528,6 +590,12 @@ export class FreebuffGameSDK {
         }
         if (data.mergedGuest && storedGuest) this.mergedGuestId = storedGuest.userId
         this.state = { ...this.state, player: nextPlayer }
+        // Outside the Discord Activity, remember the Discord website session so a reload keeps
+        // the Discord name. Freebuff accounts come from Freebuff on each visit.
+        if (!inDiscordActivityFrame()) {
+          if (data.playerId.startsWith('discord:')) writeStoredDiscordSession(nextPlayer.token as string)
+          else if (!data.playerId.startsWith('guest:')) clearStoredDiscordSession()
+        }
         // Only a guest is remembered on this device; an account comes from Freebuff each visit.
         if (data.playerId.startsWith('guest:')) writeLocalGuest(nextPlayer)
         this.emit()
@@ -546,7 +614,7 @@ export class FreebuffGameSDK {
    */
   async signInWithDiscord(accessToken: string): Promise<boolean> {
     if (this.state.player.authenticated) return false
-    const ok = await this.mintWorkerSession(undefined, accessToken)
+    const ok = await this.mintWorkerSession({ discordAccessToken: accessToken })
     return ok && this.state.player.authenticated && this.state.player.userId.startsWith('discord:')
   }
 
@@ -556,7 +624,7 @@ export class FreebuffGameSDK {
    */
   async adoptSessionToken(sessionToken: string): Promise<boolean> {
     if (this.state.player.authenticated) return false
-    const ok = await this.mintWorkerSession(undefined, undefined, sessionToken)
+    const ok = await this.mintWorkerSession({ sessionToken })
     return ok && this.state.player.authenticated && this.state.player.userId.startsWith('discord:')
   }
 

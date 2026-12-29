@@ -102,12 +102,41 @@ async function fetchDiscordProfile(
 const DISCORD_OAUTH_AUTHORIZE_URL = 'https://discord.com/oauth2/authorize'
 const DISCORD_OAUTH_TOKEN_URL = 'https://discord.com/api/oauth2/token'
 const DISCORD_OAUTH_STATE_COOKIE = 'discord_oauth_state'
-// identify = who the player is; applications.commands = lets Discord add the app to a
-// server (guild install), which is what makes the Activity available in that server.
-const DISCORD_OAUTH_SCOPES = 'identify applications.commands'
+// identify = who the player is; applications.commands = lets Discord install the app to a
+// server (guild install), which is what makes the Activity available there; bot = also adds
+// the app's bot user to the server's member list.
+const DISCORD_OAUTH_SCOPES = 'identify applications.commands bot'
 
 function randomOAuthState(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/** Swaps a Discord OAuth code for an access token (client secret stays on the server). */
+async function exchangeDiscordCode(opts: {
+  clientId: string
+  clientSecret: string
+  code: string
+  redirectUri?: string
+  fetchImpl: typeof fetch
+}): Promise<string | null> {
+  try {
+    const res = await opts.fetchImpl(DISCORD_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: opts.clientId,
+        client_secret: opts.clientSecret,
+        grant_type: 'authorization_code',
+        code: opts.code,
+        ...(opts.redirectUri ? { redirect_uri: opts.redirectUri } : {}),
+      }).toString(),
+    })
+    if (!res.ok) return null
+    const data = (await res.json().catch(() => null)) as { access_token?: unknown } | null
+    return typeof data?.access_token === 'string' && data.access_token ? data.access_token : null
+  } catch {
+    return null
+  }
 }
 
 function readCookie(request: Request, name: string): string | null {
@@ -127,12 +156,22 @@ function readCookie(request: Request, name: string): string | null {
 }
 
 /** Small self-contained page for the browser redirect flow (errors and setup hints). */
-function oauthMessagePage(title: string, message: string, origin: string | null, status: number): Response {
+function oauthMessagePage(
+  title: string,
+  message: string,
+  origin: string | null,
+  status: number,
+  setCookie?: string,
+): Response {
   const back = origin ? `<p><a href="${origin}/">Back to the game</a></p>` : ''
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,sans-serif;background:#141a12;color:#e8f0dd;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px}a{color:#ffe156}main{max-width:460px;text-align:center;line-height:1.5}</style></head><body><main><h1>${title}</h1><p>${message}</p>${back}</main></body></html>`
   return new Response(html, {
     status,
-    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...(setCookie ? { 'Set-Cookie': setCookie } : {}),
+    },
   })
 }
 
@@ -464,17 +503,14 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     const clientSecret = c.env.DISCORD_CLIENT_SECRET?.trim()
     const origin = resolveExpectedOrigin(c.req.raw, c.env)
     const secure = origin?.startsWith('https://') ? '; Secure' : ''
-    c.header(
-      'Set-Cookie',
-      `${DISCORD_OAUTH_STATE_COOKIE}=; Path=/api/discord; HttpOnly; SameSite=Lax; Max-Age=0${secure}`,
-    )
-    c.header('Cache-Control', 'no-store')
+    const clearCookie = `${DISCORD_OAUTH_STATE_COOKIE}=; Path=/api/discord; HttpOnly; SameSite=Lax; Max-Age=0${secure}`
     if (!clientId || !clientSecret || !origin) {
       return oauthMessagePage(
         'Discord login is not set up',
         'Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and APP_ORIGIN on the server, then try again.',
         origin,
         503,
+        clearCookie,
       )
     }
     const query = new URL(c.req.url).searchParams
@@ -484,6 +520,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         'Discord did not finish the sign-in. Go back to the game and try again.',
         origin,
         400,
+        clearCookie,
       )
     }
     const code = (query.get('code') ?? '').trim()
@@ -495,30 +532,17 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         'The Discord sign-in took too long or was already used. Go back to the game and try again.',
         origin,
         400,
+        clearCookie,
       )
     }
     const fetchImpl = options?.fetchImpl ?? fetch
-    let tokenRes: Response | null = null
-    try {
-      tokenRes = await fetchImpl(DISCORD_OAUTH_TOKEN_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          client_id: clientId,
-          client_secret: clientSecret,
-          grant_type: 'authorization_code',
-          code,
-          redirect_uri: `${origin}/api/discord/callback`,
-        }).toString(),
-      })
-    } catch {
-      tokenRes = null
-    }
-    const tokenData =
-      tokenRes && tokenRes.ok
-        ? ((await tokenRes.json().catch(() => null)) as { access_token?: unknown } | null)
-        : null
-    const accessToken = typeof tokenData?.access_token === 'string' ? tokenData.access_token : ''
+    const accessToken = await exchangeDiscordCode({
+      clientId,
+      clientSecret,
+      code,
+      redirectUri: `${origin}/api/discord/callback`,
+      fetchImpl,
+    })
     const profile = accessToken ? await fetchDiscordProfile(accessToken, fetchImpl) : null
     if (!profile) {
       return oauthMessagePage(
@@ -526,6 +550,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         'Discord did not confirm the sign-in. Go back to the game and try again.',
         origin,
         502,
+        clearCookie,
       )
     }
     const issued = await sessionStore.issueSession({ discord: profile }, origin, c.env.DB)
@@ -535,10 +560,13 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         'The game could not create a session. Go back to the game and try again.',
         origin,
         502,
+        clearCookie,
       )
     }
     // The token travels in the URL fragment (not sent to servers or logs); the page
     // adopts it into the game session and removes it from the address bar.
+    c.header('Set-Cookie', clearCookie)
+    c.header('Cache-Control', 'no-store')
     return c.redirect(`${origin}/#discord_session=${encodeURIComponent(issued.token)}`, 302)
   })
 
@@ -553,27 +581,9 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     const code = typeof body.code === 'string' ? body.code.trim() : ''
     if (!code || code.length > 1024) return c.json({ error: 'Missing code.' }, 400)
     const fetchImpl = options?.fetchImpl ?? fetch
-    let tokenRes: Response | null = null
-    try {
-      tokenRes = await fetchImpl('https://discord.com/api/oauth2/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          client_id: clientId,
-          client_secret: clientSecret,
-          grant_type: 'authorization_code',
-          code,
-        }).toString(),
-      })
-    } catch {
-      tokenRes = null
-    }
-    if (!tokenRes || !tokenRes.ok) return c.json({ error: 'Discord login failed.' }, 502)
-    const data = (await tokenRes.json().catch(() => null)) as { access_token?: unknown } | null
-    if (!data || typeof data.access_token !== 'string' || !data.access_token) {
-      return c.json({ error: 'Discord login failed.' }, 502)
-    }
-    return c.json({ access_token: data.access_token })
+    const accessToken = await exchangeDiscordCode({ clientId, clientSecret, code, fetchImpl })
+    if (!accessToken) return c.json({ error: 'Discord login failed.' }, 502)
+    return c.json({ access_token: accessToken })
   })
 
   app.post('/api/realtime/ticket', async (c) => {
