@@ -329,7 +329,8 @@ describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime P
     expect(loginCookie).toContain('SameSite=Lax')
     expect(loginCookie).toContain('Secure')
 
-    // 2. Callback refuses a missing state, a wrong state and a cancelled consent.
+    // 2. Callback refuses a missing cookie, a wrong state, a cancelled consent and a missing code,
+    //    and sends an authorize link built outside the game (no state) to /api/discord/login.
     const callback = (query: string, cookie?: string) =>
       app.fetch(
         new Request(`${SITE}/api/discord/callback?${query}`, {
@@ -340,10 +341,32 @@ describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime P
     const missingState = await callback(`code=web-code&state=${state}`)
     expect(missingState.status).toBe(400)
     expect(missingState.headers.get('set-cookie') ?? '').toContain('Max-Age=0')
+    expect(await missingState.text()).toContain(`${SITE}/api/discord/login`)
     expect((await callback(`code=web-code&state=${state}`, 'discord_oauth_state=other')).status).toBe(400)
     const denied = await callback(`error=access_denied&state=${state}`, `discord_oauth_state=${state}`)
     expect(denied.status).toBe(400)
     expect(denied.headers.get('set-cookie') ?? '').toContain('Max-Age=0')
+    expect(await denied.text()).toContain('Try Discord sign-in again')
+    const setCookies = (res: Response) =>
+      typeof res.headers.getSetCookie === 'function'
+        ? res.headers.getSetCookie().join('\n')
+        : (res.headers.get('set-cookie') ?? '')
+    const noState = await callback('code=web-code')
+    expect(noState.status).toBe(302)
+    expect(noState.headers.get('location')).toBe(`${SITE}/api/discord/login`)
+    expect(setCookies(noState)).toContain('discord_oauth_state=; ')
+    expect(setCookies(noState)).toContain('discord_oauth_retry=1; ')
+    const bare = await callback('')
+    expect(bare.status).toBe(302)
+    expect(bare.headers.get('location')).toBe(`${SITE}/api/discord/login`)
+    // A second stateless callback with the retry marker stops instead of looping.
+    const looped = await callback('code=web-code', 'discord_oauth_retry=1')
+    expect(looped.status).toBe(400)
+    expect(await looped.text()).toContain('Try Discord sign-in again')
+    expect(setCookies(looped)).toContain('discord_oauth_retry=; ')
+    const noCode = await callback(`state=${state}`, `discord_oauth_state=${state}`)
+    expect(noCode.status).toBe(400)
+    expect(noCode.headers.get('set-cookie') ?? '').toContain('Max-Age=0')
 
     // 3. A valid callback swaps the code with the matching redirect URI and returns signed in.
     const okRes = await callback(`code=web-code&state=${state}`, `discord_oauth_state=${state}`)

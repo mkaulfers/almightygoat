@@ -271,8 +271,20 @@ sign anyone in. Use the redirect routes instead:
   name stays after a reload. When Discord refuses the saved session, the page
   drops it and returns to a normal guest.
 
-Error pages from the callback clear the `discord_oauth_state` cookie. The
-redirect URI `<APP_ORIGIN>/api/discord/callback` must be listed under
+Start the sign-in only through `/api/discord/login` or the title screen's
+**Sign in with Discord** link. An authorize URL made by hand or with the
+Developer Portal's URL tool has no `state` value and no sign-in cookie; when
+Discord returns to `/api/discord/callback`, the callback redirects to
+`/api/discord/login`, which runs the proper flow with one more Discord
+approval screen (a short-lived `discord_oauth_retry` cookie stops a redirect
+loop if a stateless callback comes back again). A portal Install Link without
+`redirect_uri`/`response_type` stays inside Discord and never reaches the
+callback. The callback logs each rejection reason (cancelled, missing cookie,
+state mismatch, missing code, failed exchange) and its error pages tell them
+apart, clear the sign-in cookies, and contain a **Try Discord sign-in again**
+link.
+
+The redirect URI `<APP_ORIGIN>/api/discord/callback` must be listed under
 **OAuth2 > Redirects** in the Discord Developer Portal. Outside Discord and
 outside embedded iframes, the title screen shows a **Sign in with Discord**
 link to `/api/discord/login`.

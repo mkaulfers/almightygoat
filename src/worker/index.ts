@@ -102,6 +102,8 @@ async function fetchDiscordProfile(
 const DISCORD_OAUTH_AUTHORIZE_URL = 'https://discord.com/oauth2/authorize'
 const DISCORD_OAUTH_TOKEN_URL = 'https://discord.com/api/oauth2/token'
 const DISCORD_OAUTH_STATE_COOKIE = 'discord_oauth_state'
+/** Short-lived marker set when a stateless callback is sent to /api/discord/login (loop guard). */
+const DISCORD_OAUTH_RETRY_COOKIE = 'discord_oauth_retry'
 // identify = who the player is; applications.commands = lets Discord install the app to a
 // server (guild install), which is what makes the Activity available there; bot = also adds
 // the app's bot user to the server's member list.
@@ -155,24 +157,33 @@ function readCookie(request: Request, name: string): string | null {
   return null
 }
 
+/** Cookie attributes for the OAuth cookies (all live under /api/discord). */
+function oauthCookieAttrs(origin: string | null, maxAgeSec: number): string {
+  const secure = origin?.startsWith('https://') ? '; Secure' : ''
+  return `Path=/api/discord; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure}`
+}
+
 /** Small self-contained page for the browser redirect flow (errors and setup hints). */
-function oauthMessagePage(
-  title: string,
-  message: string,
-  origin: string | null,
-  status: number,
-  setCookie?: string,
-): Response {
-  const back = origin ? `<p><a href="${origin}/">Back to the game</a></p>` : ''
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,sans-serif;background:#141a12;color:#e8f0dd;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px}a{color:#ffe156}main{max-width:460px;text-align:center;line-height:1.5}</style></head><body><main><h1>${title}</h1><p>${message}</p>${back}</main></body></html>`
-  return new Response(html, {
-    status,
-    headers: {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store',
-      ...(setCookie ? { 'Set-Cookie': setCookie } : {}),
-    },
+function oauthMessagePage(page: {
+  title: string
+  message: string
+  origin: string | null
+  status: number
+  /** Set-Cookie headers to send (for example to clear the sign-in cookie). */
+  cookies?: string[]
+  /** Show a "Try Discord sign-in again" link to /api/discord/login. */
+  retry?: boolean
+}): Response {
+  const links = page.origin
+    ? `${page.retry ? `<p><a href="${page.origin}/api/discord/login">Try Discord sign-in again</a></p>` : ''}<p><a href="${page.origin}/">Back to the game</a></p>`
+    : ''
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${page.title}</title><style>body{font-family:system-ui,sans-serif;background:#141a12;color:#e8f0dd;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px}a{color:#ffe156}main{max-width:460px;text-align:center;line-height:1.5}</style></head><body><main><h1>${page.title}</h1><p>${page.message}</p>${links}</main></body></html>`
+  const headers = new Headers({
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
   })
+  for (const cookie of page.cookies ?? []) headers.append('Set-Cookie', cookie)
+  return new Response(html, { status: page.status, headers })
 }
 
 /** Biggest world save the worker keeps (packed tiles for a heavily built world). */
@@ -472,12 +483,12 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     const clientSecret = c.env.DISCORD_CLIENT_SECRET?.trim()
     const origin = resolveExpectedOrigin(c.req.raw, c.env)
     if (!clientId || !clientSecret || !origin) {
-      return oauthMessagePage(
-        'Discord login is not set up',
-        'Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and APP_ORIGIN on the server, then try again.',
+      return oauthMessagePage({
+        title: 'Discord login is not set up',
+        message: 'Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and APP_ORIGIN on the server, then try again.',
         origin,
-        503,
-      )
+        status: 503,
+      })
     }
     const state = randomOAuthState()
     const url = new URL(DISCORD_OAUTH_AUTHORIZE_URL)
@@ -489,11 +500,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     url.searchParams.set('integration_type', '0')
     url.searchParams.set('prompt', 'consent')
     url.searchParams.set('state', state)
-    const secure = origin.startsWith('https://') ? '; Secure' : ''
-    c.header(
-      'Set-Cookie',
-      `${DISCORD_OAUTH_STATE_COOKIE}=${state}; Path=/api/discord; HttpOnly; SameSite=Lax; Max-Age=600${secure}`,
-    )
+    c.header('Set-Cookie', `${DISCORD_OAUTH_STATE_COOKIE}=${state}; ${oauthCookieAttrs(origin, 600)}`)
     c.header('Cache-Control', 'no-store')
     return c.redirect(url.toString(), 302)
   })
@@ -502,37 +509,84 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     const clientId = c.env.DISCORD_CLIENT_ID?.trim()
     const clientSecret = c.env.DISCORD_CLIENT_SECRET?.trim()
     const origin = resolveExpectedOrigin(c.req.raw, c.env)
-    const secure = origin?.startsWith('https://') ? '; Secure' : ''
-    const clearCookie = `${DISCORD_OAUTH_STATE_COOKIE}=; Path=/api/discord; HttpOnly; SameSite=Lax; Max-Age=0${secure}`
+    const clearStateCookie = `${DISCORD_OAUTH_STATE_COOKIE}=; ${oauthCookieAttrs(origin, 0)}`
+    const retryCookie = `${DISCORD_OAUTH_RETRY_COOKIE}=1; ${oauthCookieAttrs(origin, 120)}`
+    const clearRetryCookie = `${DISCORD_OAUTH_RETRY_COOKIE}=; ${oauthCookieAttrs(origin, 0)}`
     if (!clientId || !clientSecret || !origin) {
-      return oauthMessagePage(
-        'Discord login is not set up',
-        'Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and APP_ORIGIN on the server, then try again.',
+      return oauthMessagePage({
+        title: 'Discord login is not set up',
+        message: 'Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and APP_ORIGIN on the server, then try again.',
         origin,
-        503,
-        clearCookie,
-      )
+        status: 503,
+        cookies: [clearStateCookie],
+      })
+    }
+    const fail = (
+      reason: string,
+      title: string,
+      message: string,
+      status: number,
+      cookies: string[] = [clearStateCookie],
+    ) => {
+      console.warn(`[discord-oauth] callback: ${reason}`)
+      return oauthMessagePage({ title, message, origin, status, cookies, retry: true })
     }
     const query = new URL(c.req.url).searchParams
-    if (query.get('error')) {
-      return oauthMessagePage(
-        'Discord login cancelled',
-        'Discord did not finish the sign-in. Go back to the game and try again.',
-        origin,
+    const rawError = (query.get('error') ?? '').trim()
+    if (rawError) {
+      const safeError = rawError.replace(/[^a-z0-9_]/gi, '').slice(0, 40) || 'unknown'
+      return fail(
+        `Discord returned error ${safeError}`,
+        safeError === 'access_denied' ? 'Discord login cancelled' : 'Discord login failed',
+        'Discord did not finish the sign-in. Start the sign-in again.',
         400,
-        clearCookie,
       )
     }
     const code = (query.get('code') ?? '').trim()
     const state = (query.get('state') ?? '').trim()
     const cookieState = readCookie(c.req.raw, DISCORD_OAUTH_STATE_COOKIE)
-    if (!code || code.length > 1024 || !state || !cookieState || state !== cookieState) {
-      return oauthMessagePage(
-        'Discord login expired',
-        'The Discord sign-in took too long or was already used. Go back to the game and try again.',
-        origin,
+    if (!state) {
+      // No state means the authorize link was built outside the game (for example with the
+      // Developer Portal URL tool), so this browser has no sign-in cookie. Run the proper
+      // flow: /api/discord/login sets the cookie and sends the browser back to Discord.
+      // A short-lived retry cookie stops a second stateless callback from looping.
+      if (readCookie(c.req.raw, DISCORD_OAUTH_RETRY_COOKIE)) {
+        return fail(
+          'no state again after redirecting to /api/discord/login; stopping',
+          'Discord login failed',
+          'Discord did not send the sign-in state back to the game. Open the game and start the sign-in again.',
+          400,
+          [clearStateCookie, clearRetryCookie],
+        )
+      }
+      console.warn('[discord-oauth] callback: no state parameter; redirecting to /api/discord/login')
+      c.header('Set-Cookie', clearStateCookie)
+      c.header('Set-Cookie', retryCookie, { append: true })
+      c.header('Cache-Control', 'no-store')
+      return c.redirect(`${origin}/api/discord/login`, 302)
+    }
+    if (!cookieState) {
+      return fail(
+        'state present but the sign-in cookie is missing',
+        'Discord login could not finish',
+        'Your browser did not send the sign-in cookie. Allow cookies for this site, then start the sign-in again. If you opened the callback link in another browser, use the same browser for the whole sign-in.',
         400,
-        clearCookie,
+      )
+    }
+    if (state !== cookieState) {
+      return fail(
+        'state mismatch (older tab, reused link or over 10 minutes)',
+        'Discord login expired',
+        'This sign-in link was already used, came from an older tab, or took longer than 10 minutes. Start the sign-in again.',
+        400,
+      )
+    }
+    if (!code || code.length > 1024) {
+      return fail(
+        'no usable code',
+        'Discord login failed',
+        'Discord did not send an approval code. Start the sign-in again.',
+        400,
       )
     }
     const fetchImpl = options?.fetchImpl ?? fetch
@@ -545,27 +599,26 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     })
     const profile = accessToken ? await fetchDiscordProfile(accessToken, fetchImpl) : null
     if (!profile) {
-      return oauthMessagePage(
+      return fail(
+        'token exchange or /users/@me failed',
         'Discord login failed',
-        'Discord did not confirm the sign-in. Go back to the game and try again.',
-        origin,
+        'Discord did not confirm the sign-in. Start the sign-in again.',
         502,
-        clearCookie,
       )
     }
     const issued = await sessionStore.issueSession({ discord: profile }, origin, c.env.DB)
     if (!issued.ok) {
-      return oauthMessagePage(
+      return fail(
+        'could not create a game session',
         'Discord login failed',
-        'The game could not create a session. Go back to the game and try again.',
-        origin,
+        'The game could not create a session. Start the sign-in again.',
         502,
-        clearCookie,
       )
     }
     // The token travels in the URL fragment (not sent to servers or logs); the page
     // adopts it into the game session and removes it from the address bar.
-    c.header('Set-Cookie', clearCookie)
+    c.header('Set-Cookie', clearStateCookie)
+    c.header('Set-Cookie', clearRetryCookie, { append: true })
     c.header('Cache-Control', 'no-store')
     return c.redirect(`${origin}/#discord_session=${encodeURIComponent(issued.token)}`, 302)
   })
