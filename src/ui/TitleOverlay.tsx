@@ -33,6 +33,8 @@ export function TitleOverlay(props: {
   nameFromDiscord: boolean
   /** Discord avatar URL, when signed in on Discord. */
   avatarUrl?: string | null
+  /** Starts the Discord website sign-in and server install; absent inside Discord or when signed in. */
+  discordLoginUrl?: string
   profile: PlayerProfile
   loadingSlot: string | null
   /** Refetch key for the leaderboards (scores posted, session ready). */
@@ -211,6 +213,11 @@ export function TitleOverlay(props: {
               }}
             />
           </div>
+          {props.discordLoginUrl && !nameLocked && (
+            <a className="mb-link-button" href={props.discordLoginUrl}>
+              Sign in with Discord
+            </a>
+          )}
         </div>
 
         <div className="fb-dialog mb-home-card">

@@ -477,7 +477,11 @@ export class FreebuffGameSDK {
     }, ms)
   }
 
-  private async mintWorkerSession(bridgeToken?: string, discordAccessToken?: string): Promise<boolean> {
+  private async mintWorkerSession(
+    bridgeToken?: string,
+    discordAccessToken?: string,
+    authorizationToken?: string,
+  ): Promise<boolean> {
     if (typeof fetch === 'undefined') return false
     const storedGuest = readStoredGuest()
     try {
@@ -485,8 +489,12 @@ export class FreebuffGameSDK {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          // A guest renews its own session; a bridge token speaks for itself.
-          ...(bridgeToken ? {} : this.getAuthHeaders()),
+          // A guest renews its own session; a bridge token or an explicit session speaks for itself.
+          ...(authorizationToken
+            ? { Authorization: `Bearer ${authorizationToken}` }
+            : bridgeToken
+              ? {}
+              : this.getAuthHeaders()),
         },
         body: JSON.stringify({
           bridgeToken,
@@ -494,7 +502,8 @@ export class FreebuffGameSDK {
           handle: this.state.player.handle,
           displayName: this.state.player.displayName,
           // First signed-in play on a browser that played as a guest: carry that progress over.
-          mergeGuestToken: bridgeToken || discordAccessToken ? storedGuest?.token : undefined,
+          mergeGuestToken:
+            bridgeToken || discordAccessToken || authorizationToken ? storedGuest?.token : undefined,
         }),
       })
       if (!res.ok) return false
@@ -538,6 +547,16 @@ export class FreebuffGameSDK {
   async signInWithDiscord(accessToken: string): Promise<boolean> {
     if (this.state.player.authenticated) return false
     const ok = await this.mintWorkerSession(undefined, accessToken)
+    return ok && this.state.player.authenticated && this.state.player.userId.startsWith('discord:')
+  }
+
+  /**
+   * Adopts the session that /api/discord/callback created for a Discord website sign-in.
+   * It renews the session so the browser gets a fresh token, and keeps the Discord name.
+   */
+  async adoptSessionToken(sessionToken: string): Promise<boolean> {
+    if (this.state.player.authenticated) return false
+    const ok = await this.mintWorkerSession(undefined, undefined, sessionToken)
     return ok && this.state.player.authenticated && this.state.player.userId.startsWith('discord:')
   }
 

@@ -99,6 +99,43 @@ async function fetchDiscordProfile(
   }
 }
 
+const DISCORD_OAUTH_AUTHORIZE_URL = 'https://discord.com/oauth2/authorize'
+const DISCORD_OAUTH_TOKEN_URL = 'https://discord.com/api/oauth2/token'
+const DISCORD_OAUTH_STATE_COOKIE = 'discord_oauth_state'
+// identify = who the player is; applications.commands = lets Discord add the app to a
+// server (guild install), which is what makes the Activity available in that server.
+const DISCORD_OAUTH_SCOPES = 'identify applications.commands'
+
+function randomOAuthState(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+function readCookie(request: Request, name: string): string | null {
+  const header = request.headers.get('cookie')
+  if (!header) return null
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq === -1) continue
+    if (part.slice(0, eq).trim() !== name) continue
+    try {
+      return decodeURIComponent(part.slice(eq + 1).trim())
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/** Small self-contained page for the browser redirect flow (errors and setup hints). */
+function oauthMessagePage(title: string, message: string, origin: string | null, status: number): Response {
+  const back = origin ? `<p><a href="${origin}/">Back to the game</a></p>` : ''
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,sans-serif;background:#141a12;color:#e8f0dd;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px}a{color:#ffe156}main{max-width:460px;text-align:center;line-height:1.5}</style></head><body><main><h1>${title}</h1><p>${message}</p>${back}</main></body></html>`
+  return new Response(html, {
+    status,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+  })
+}
+
 /** Biggest world save the worker keeps (packed tiles for a heavily built world). */
 const MAX_SAVE_BYTES = 600_000
 const MAX_PROFILE_BYTES = 16_384
@@ -384,6 +421,125 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       realtime: !!c.env.REALTIME,
       mergedGuest,
     })
+  })
+
+  // Discord OAuth2 from the website (outside the Discord Activity):
+  //   GET /api/discord/login    -> Discord consent + server picker, adds the app to that server
+  //   GET /api/discord/callback -> swaps the code, signs the browser in as the Discord user
+  // The OAuth2 redirect URI to allow in the Discord Developer Portal is
+  // <APP_ORIGIN>/api/discord/callback.
+  app.get('/api/discord/login', (c) => {
+    const clientId = c.env.DISCORD_CLIENT_ID?.trim()
+    const clientSecret = c.env.DISCORD_CLIENT_SECRET?.trim()
+    const origin = resolveExpectedOrigin(c.req.raw, c.env)
+    if (!clientId || !clientSecret || !origin) {
+      return oauthMessagePage(
+        'Discord login is not set up',
+        'Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and APP_ORIGIN on the server, then try again.',
+        origin,
+        503,
+      )
+    }
+    const state = randomOAuthState()
+    const url = new URL(DISCORD_OAUTH_AUTHORIZE_URL)
+    url.searchParams.set('client_id', clientId)
+    url.searchParams.set('response_type', 'code')
+    url.searchParams.set('redirect_uri', `${origin}/api/discord/callback`)
+    url.searchParams.set('scope', DISCORD_OAUTH_SCOPES)
+    // integration_type=0 is a guild install: the user picks a server and the app is added to it.
+    url.searchParams.set('integration_type', '0')
+    url.searchParams.set('prompt', 'consent')
+    url.searchParams.set('state', state)
+    const secure = origin.startsWith('https://') ? '; Secure' : ''
+    c.header(
+      'Set-Cookie',
+      `${DISCORD_OAUTH_STATE_COOKIE}=${state}; Path=/api/discord; HttpOnly; SameSite=Lax; Max-Age=600${secure}`,
+    )
+    c.header('Cache-Control', 'no-store')
+    return c.redirect(url.toString(), 302)
+  })
+
+  app.get('/api/discord/callback', async (c) => {
+    const clientId = c.env.DISCORD_CLIENT_ID?.trim()
+    const clientSecret = c.env.DISCORD_CLIENT_SECRET?.trim()
+    const origin = resolveExpectedOrigin(c.req.raw, c.env)
+    const secure = origin?.startsWith('https://') ? '; Secure' : ''
+    c.header(
+      'Set-Cookie',
+      `${DISCORD_OAUTH_STATE_COOKIE}=; Path=/api/discord; HttpOnly; SameSite=Lax; Max-Age=0${secure}`,
+    )
+    c.header('Cache-Control', 'no-store')
+    if (!clientId || !clientSecret || !origin) {
+      return oauthMessagePage(
+        'Discord login is not set up',
+        'Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and APP_ORIGIN on the server, then try again.',
+        origin,
+        503,
+      )
+    }
+    const query = new URL(c.req.url).searchParams
+    if (query.get('error')) {
+      return oauthMessagePage(
+        'Discord login cancelled',
+        'Discord did not finish the sign-in. Go back to the game and try again.',
+        origin,
+        400,
+      )
+    }
+    const code = (query.get('code') ?? '').trim()
+    const state = (query.get('state') ?? '').trim()
+    const cookieState = readCookie(c.req.raw, DISCORD_OAUTH_STATE_COOKIE)
+    if (!code || code.length > 1024 || !state || !cookieState || state !== cookieState) {
+      return oauthMessagePage(
+        'Discord login expired',
+        'The Discord sign-in took too long or was already used. Go back to the game and try again.',
+        origin,
+        400,
+      )
+    }
+    const fetchImpl = options?.fetchImpl ?? fetch
+    let tokenRes: Response | null = null
+    try {
+      tokenRes = await fetchImpl(DISCORD_OAUTH_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: `${origin}/api/discord/callback`,
+        }).toString(),
+      })
+    } catch {
+      tokenRes = null
+    }
+    const tokenData =
+      tokenRes && tokenRes.ok
+        ? ((await tokenRes.json().catch(() => null)) as { access_token?: unknown } | null)
+        : null
+    const accessToken = typeof tokenData?.access_token === 'string' ? tokenData.access_token : ''
+    const profile = accessToken ? await fetchDiscordProfile(accessToken, fetchImpl) : null
+    if (!profile) {
+      return oauthMessagePage(
+        'Discord login failed',
+        'Discord did not confirm the sign-in. Go back to the game and try again.',
+        origin,
+        502,
+      )
+    }
+    const issued = await sessionStore.issueSession({ discord: profile }, origin, c.env.DB)
+    if (!issued.ok) {
+      return oauthMessagePage(
+        'Discord login failed',
+        'The game could not create a session. Go back to the game and try again.',
+        origin,
+        502,
+      )
+    }
+    // The token travels in the URL fragment (not sent to servers or logs); the page
+    // adopts it into the game session and removes it from the address bar.
+    return c.redirect(`${origin}/#discord_session=${encodeURIComponent(issued.token)}`, 302)
   })
 
   // Discord Activity login: swap the OAuth code for an access token (the client secret stays here).

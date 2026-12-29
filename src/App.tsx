@@ -8,7 +8,14 @@ import type { FurnitureEntity, GameMode, StationType } from './game/types'
 import { isPrivateSlot, restoreWorld, slotFor, type WorldSave } from './game/save'
 import { MultiplayerClient, type ConnectionStatus } from './net/multiplayer'
 import { progress } from './net/progress'
-import { connectDiscord, discordRoomCode, isInDiscordActivity, type DiscordIdentity } from './sdk/discord'
+import { discordClientId } from './config'
+import {
+  connectDiscord,
+  discordRoomCode,
+  isInDiscordActivity,
+  takeDiscordSessionToken,
+  type DiscordIdentity,
+} from './sdk/discord'
 import { gameSdk, type BridgeInitState } from './sdk/freebuff-game-sdk'
 import { FeedbackModal } from './ui/FeedbackModal'
 import { Hud, type ActivePanel } from './ui/Hud'
@@ -212,7 +219,7 @@ export function App() {
       Boolean(window.matchMedia?.('(pointer: coarse)').matches)
     setIsTouch(coarse)
     const unsub = gameSdk.subscribe(setSdkState)
-    void gameSdk.init().then((st) => {
+    void gameSdk.init().then(async (st) => {
       if (engineRef.current) {
         engineRef.current.setIdentity(
           st.player.userId,
@@ -222,6 +229,19 @@ export function App() {
       }
       if (st.params.room) {
         gameSdk.track('invite_joined', { room: st.params.room })
+      }
+      // Back from the Discord website sign-in (/api/discord/callback): the session token is in
+      // the URL fragment. Adopt it as this browser's session; the Discord name stays locked.
+      const sessionToken = takeDiscordSessionToken()
+      if (sessionToken && !st.player.authenticated) {
+        const ok = await gameSdk.adoptSessionToken(sessionToken)
+        const next = gameSdk.getState()
+        if (ok) {
+          engineRef.current?.setIdentity(next.player.userId, next.player.handle, next.player.displayName)
+          showToast(`Signed in as ${next.player.displayName}`)
+        } else {
+          showToast('Discord sign-in failed. Try again.')
+        }
       }
     })
     // Inside a Discord Activity: sign in with Discord. The server checks the Discord
@@ -849,8 +869,11 @@ export function App() {
   // In Discord the name stays locked to the Discord account. While sign-in runs the start
   // buttons wait, so a game never starts under an old guest name. If Discord sign-in
   // fails or times out, the game falls back to a normal guest who can pick a name.
+  // A Discord account can come from the Activity sign-in or from the website Discord login.
+  const isDiscordAccount =
+    sdkState.player.authenticated && sdkState.player.userId.startsWith('discord:')
   const discordPending = discordStatus === 'connecting'
-  const titleNameFromDiscord = inDiscord && discordStatus !== 'failed'
+  const titleNameFromDiscord = isDiscordAccount || (inDiscord && discordStatus !== 'failed')
   const titleName = discordPending ? 'Signing in…' : sdkState.player.displayName
 
   return (
@@ -873,7 +896,7 @@ export function App() {
       {!started && engine && (
         <TitleOverlay
           playerName={titleName}
-          nameFromFreebuff={sdkState.player.authenticated}
+          nameFromFreebuff={sdkState.player.authenticated && !isDiscordAccount}
           profile={progress.profile}
           loadingSlot={loadingWorld ?? (discordPending ? 'discord' : null)}
           boardsKey={`${sdkState.ready ? sdkState.player.userId : 'anon'}:${progress.scoresVersion}`}
@@ -886,6 +909,11 @@ export function App() {
           }
           nameFromDiscord={titleNameFromDiscord}
           avatarUrl={discordUser?.avatarUrl ?? null}
+          discordLoginUrl={
+            !inDiscord && !sdkState.player.authenticated && discordClientId()
+              ? '/api/discord/login'
+              : undefined
+          }
           initialMode={
             sdkState.params.mode === 'score_rush' ||
             sdkState.params.mode === 'creative' ||

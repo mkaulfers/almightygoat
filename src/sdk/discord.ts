@@ -27,6 +27,23 @@ export function isInDiscordActivity(): boolean {
   return new URLSearchParams(window.location.search).has('frame_id')
 }
 
+/**
+ * Reads the session token that /api/discord/callback returns in the URL fragment
+ * (`#discord_session=...`) and removes it from the address bar. Returns null when absent.
+ */
+export function takeDiscordSessionToken(): string | null {
+  if (typeof window === 'undefined' || !window.location.hash) return null
+  const hash = new URLSearchParams(window.location.hash.slice(1))
+  const token = hash.get('discord_session')
+  if (!token) return null
+  try {
+    window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  } catch {
+    // History API blocked (rare): the token still gets adopted; most browsers allow this.
+  }
+  return /^fbs_[A-Za-z0-9_-]{20,128}$/.test(token) ? token : null
+}
+
 /** A room code derived from the Discord channel, so friends in one voice channel share a world. */
 export function discordRoomCode(channelId: string | null | undefined): string | null {
   if (!channelId) return null

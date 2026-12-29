@@ -235,6 +235,28 @@ scope and plays under their Discord name and avatar:
   the token to `/api/session`, which accepts a Discord token only from the
   Discord proxy origin and checks it with Discord.
 
+#### Website sign-in and adding the app to a server
+
+Redirecting to the site root does not add the app to a server and does not
+sign anyone in. Use the redirect routes instead:
+
+- `GET /api/discord/login` sends the browser to Discord with the `identify`
+  and `applications.commands` scopes, `integration_type=0` (guild install)
+  and `prompt=consent`, plus a random `state` in an HttpOnly `SameSite=Lax`
+  cookie (`discord_oauth_state`). Discord shows the server picker and adds
+  the app to the chosen server; `applications.commands` is the install an
+  Activity needs, and it adds the app without a bot member in the member
+  list.
+- `GET /api/discord/callback` checks `state` against the cookie, swaps the
+  `code` with the same `redirect_uri`, reads `GET /users/@me`, issues a
+  `discord:<id>` session and redirects to `/#discord_session=<token>`. The
+  page adopts that session through `/api/session` (Discord name locked, guest
+  progress carried over) and removes the token from the address bar.
+
+The redirect URI `<APP_ORIGIN>/api/discord/callback` must be listed under
+**OAuth2 > Redirects** in the Discord Developer Portal. Outside Discord, the
+title screen shows a **Sign in with Discord** link to `/api/discord/login`.
+
 ### Vultr deployment
 
 The server `.env` (`/srv/almighty-game/.env`) needs:
@@ -243,7 +265,10 @@ The server `.env` (`/srv/almighty-game/.env`) needs:
   at Docker build time (also passed as the build arg in `compose.yaml`).
 - `DISCORD_CLIENT_ID` — the same Client ID, used at runtime to accept the
   Discord proxy origin.
-- `DISCORD_CLIENT_SECRET` — Discord Client Secret, used by `/api/discord/token`.
+- `DISCORD_CLIENT_SECRET` — Discord Client Secret, used by `/api/discord/token`
+  and `/api/discord/callback`.
+- `APP_ORIGIN` — public HTTPS origin (`https://95.179.178.176`). The redirect
+  routes build the OAuth `redirect_uri` from it.
 
 `vultr/setup-git-deploy.sh` writes these from your local `.env` (it copies
 `VITE_DISCORD_CLIENT_ID` into both ID variables). After changing the Client ID,
@@ -254,12 +279,19 @@ redeploy (push to `main` or run `ssh vultr-docker almighty-deploy`).
 1. Create an application (or open the existing one) and note its Client ID and
    Client Secret. Put them in `.env` as shown in `.env.example`.
 2. Under **Activities**, turn on **Embedded App**.
-3. Add a URL Mapping with prefix `/` and target your deployed host without
+3. Under **OAuth2 > Redirects**, add
+   `https://95.179.178.176/api/discord/callback` (replace the host with your
+   domain if you use one). This makes the `/api/discord/login` redirect work.
+4. Add a URL Mapping with prefix `/` and target your deployed host without
    `https://` (for example `game.example.com`; the Vultr IP
    `95.179.178.176` also works if Discord accepts an IP target).
-4. Install the app to a server and launch it from a voice channel's
-   Activities button. The game opens inside Discord and the player's Discord
-   name becomes their character name.
+5. Add the app to your server: open `https://95.179.178.176/api/discord/login`
+   in a browser (or click **Sign in with Discord** on the title screen), pick
+   your server, and approve. You return to the game signed in with your
+   Discord name. The portal's Install Link is optional for this.
+6. Launch the Activity from a voice channel's Activities button. The game
+   opens inside Discord and each player's Discord name becomes their
+   character name.
 
 Discord embeds the page from `https://<client id>.discordsays.com` inside
 `discord.com`; the server sends `frame-ancestors` for `discord.com` and

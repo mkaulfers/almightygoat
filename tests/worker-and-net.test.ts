@@ -237,6 +237,120 @@ describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime P
     expect(electHost([m1, m3])).toBe('conn_b')
   })
 
+  test('Discord OAuth: /api/discord/login installs the app to a server; callback signs the browser in with the Discord name', async () => {
+    const CLIENT_ID = '1585867497284968541'
+    const SITE = 'https://95.179.178.176'
+    const tokenRequests: URLSearchParams[] = []
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === 'https://discord.com/api/oauth2/token') {
+        const form = new URLSearchParams(String(init?.body ?? ''))
+        tokenRequests.push(form)
+        if (init?.method === 'POST' && form.get('code') === 'web-code') {
+          return Response.json({ access_token: 'web-access-token', token_type: 'Bearer' })
+        }
+        return Response.json({ error: 'invalid_grant' }, { status: 400 })
+      }
+      if (url === 'https://discord.com/api/users/@me') {
+        const auth = new Headers(init?.headers).get('authorization')
+        if (auth === 'Bearer web-access-token') {
+          return Response.json({ id: '424242', username: 'webgoat', global_name: 'Web Goat' })
+        }
+        return Response.json({ message: '401: Unauthorized' }, { status: 401 })
+      }
+      return Response.json({ message: 'unexpected url' }, { status: 500 })
+    }) as typeof fetch
+    const app = createWorkerApp({ fetchImpl })
+    const env: WorkerEnv = {
+      APP_ORIGIN: SITE,
+      DISCORD_CLIENT_ID: CLIENT_ID,
+      DISCORD_CLIENT_SECRET: 'secret',
+      DB: createTestD1(),
+      ASSETS: { fetch: async () => new Response('ok') } as unknown as Fetcher,
+    }
+
+    // 1. Login sends the browser to Discord with the server-install scope and a CSRF state cookie.
+    const loginRes = await app.fetch(new Request(`${SITE}/api/discord/login`), env)
+    expect(loginRes.status).toBe(302)
+    const loginUrl = new URL(loginRes.headers.get('location') ?? '')
+    expect(loginUrl.origin + loginUrl.pathname).toBe('https://discord.com/oauth2/authorize')
+    expect(loginUrl.searchParams.get('client_id')).toBe(CLIENT_ID)
+    expect(loginUrl.searchParams.get('response_type')).toBe('code')
+    expect(loginUrl.searchParams.get('redirect_uri')).toBe(`${SITE}/api/discord/callback`)
+    expect(loginUrl.searchParams.get('scope')).toBe('identify applications.commands')
+    expect(loginUrl.searchParams.get('integration_type')).toBe('0')
+    expect(loginUrl.searchParams.get('prompt')).toBe('consent')
+    const state = loginUrl.searchParams.get('state') ?? ''
+    expect(state).toMatch(/^[0-9a-f]{32}$/)
+    const loginCookie = loginRes.headers.get('set-cookie') ?? ''
+    expect(loginCookie).toContain(`discord_oauth_state=${state}`)
+    expect(loginCookie).toContain('HttpOnly')
+    expect(loginCookie).toContain('SameSite=Lax')
+    expect(loginCookie).toContain('Secure')
+
+    // 2. Callback refuses a missing state, a wrong state and a cancelled consent.
+    const callback = (query: string, cookie?: string) =>
+      app.fetch(
+        new Request(`${SITE}/api/discord/callback?${query}`, {
+          headers: cookie ? { Cookie: cookie } : {},
+        }),
+        env,
+      )
+    expect((await callback(`code=web-code&state=${state}`)).status).toBe(400)
+    expect((await callback(`code=web-code&state=${state}`, 'discord_oauth_state=other')).status).toBe(400)
+    expect(
+      (await callback(`error=access_denied&state=${state}`, `discord_oauth_state=${state}`)).status,
+    ).toBe(400)
+
+    // 3. A valid callback swaps the code with the matching redirect URI and returns signed in.
+    const okRes = await callback(`code=web-code&state=${state}`, `discord_oauth_state=${state}`)
+    expect(okRes.status).toBe(302)
+    const returnUrl = okRes.headers.get('location') ?? ''
+    expect(returnUrl.startsWith(`${SITE}/#discord_session=fbs_`)).toBe(true)
+    expect(okRes.headers.get('set-cookie') ?? '').toContain('Max-Age=0')
+    const exchanged = tokenRequests.at(-1)
+    expect(exchanged?.get('redirect_uri')).toBe(`${SITE}/api/discord/callback`)
+    expect(exchanged?.get('client_secret')).toBe('secret')
+    expect(exchanged?.get('grant_type')).toBe('authorization_code')
+    const sessionToken = decodeURIComponent(returnUrl.split('#discord_session=')[1] ?? '')
+
+    // 4. The page renews that session at /api/session: the player stays the Discord account and name.
+    const adoptRes = await app.fetch(
+      new Request(`${SITE}/api/session`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: SITE,
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ handle: 'chosen', displayName: 'Chosen Name' }),
+      }),
+      env,
+    )
+    expect(adoptRes.status).toBe(200)
+    const player = (await adoptRes.json()) as {
+      playerId: string
+      displayName: string
+      handle: string
+      authenticated: boolean
+    }
+    expect(player.playerId).toBe('discord:424242')
+    expect(player.displayName).toBe('Web Goat')
+    expect(player.handle).toBe('webgoat')
+    expect(player.authenticated).toBe(true)
+
+    // 5. A code Discord refuses gives a failed-login page, not a session.
+    const badRes = await callback('code=bad-code&state=' + state, `discord_oauth_state=${state}`)
+    expect(badRes.status).toBe(502)
+
+    // 6. Without Discord credentials the route explains the setup instead of redirecting.
+    const unconfigured = await app.fetch(new Request(`${SITE}/api/discord/login`), {
+      ...env,
+      DISCORD_CLIENT_SECRET: '',
+    })
+    expect(unconfigured.status).toBe(503)
+  })
+
   test('Discord Activity: server binds session to the Discord user and name; proxy origin gets writes and realtime', async () => {
     const CLIENT_ID = '1585867497284968541'
     const SITE = 'https://95.179.178.176'
