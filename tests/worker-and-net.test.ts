@@ -1,0 +1,330 @@
+import { describe, expect, test } from 'bun:test'
+import {
+  chunkDiffsIntoFrames,
+  electHost,
+  encodeBoundedFrame,
+  MAX_FRAME_BYTES,
+} from '../src/net/protocol'
+import { TileId, type TileDiff } from '../src/game/types'
+import { createWorkerApp, type WorkerEnv } from '../src/worker/index'
+import {
+  FREEBUFF_GAME_TOKEN_ISSUER,
+  FREEBUFF_GAME_TOKEN_TYP,
+  type PublicRsaJwk,
+} from '../src/worker/verify-game-token'
+import { createSqliteD1 } from './support/sqlite-d1'
+
+// Real SQL on an in-memory SQLite database (see tests/support/sqlite-d1.ts)
+function createTestD1(): D1Database {
+  return createSqliteD1().db
+}
+
+describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime Protocol', () => {
+  test('Worker enforces Bearer auth, omits X-Frame-Options, sets CSP frame-ancestors, and persists D1 chunk diffs', async () => {
+    const app = createWorkerApp()
+    const published: Array<{ room: string; event: string; data: unknown }> = []
+    const env: WorkerEnv = {
+      APP_ORIGIN: 'http://127.0.0.1:5189',
+      DB: createTestD1(),
+      ASSETS: { fetch: async () => new Response('ok') } as unknown as Fetcher,
+      REALTIME: {
+        idFromName: (n: string) => n,
+        get: () => ({
+          fetch: async (req: Request) => {
+            const url = new URL(req.url)
+            const body = (await req.json()) as Record<string, unknown>
+            if (url.pathname === '/publish') {
+              published.push(body as { room: string; event: string; data: unknown })
+              return Response.json({ ok: true })
+            }
+            return Response.json({
+              ticket: 'a'.repeat(64),
+              expiresAt: Date.now() + 30_000,
+              websocketUrl: 'ws://127.0.0.1:8788/.well-known/freebuff/realtime?ticket=' + 'a'.repeat(64),
+            })
+          },
+        }),
+      } as unknown as DurableObjectNamespace,
+    }
+
+    // 1. Health check, static asset immutable headers & Framing headers
+    const healthRes = await app.fetch(new Request('http://127.0.0.1:5189/healthz'), env)
+    expect(healthRes.status).toBe(200)
+    expect(healthRes.headers.get('X-Frame-Options')).toBeNull()
+    expect(healthRes.headers.get('Content-Security-Policy')).toContain('frame-ancestors')
+    expect(healthRes.headers.get('Content-Security-Policy')).toContain('https://freebuff.com')
+
+    // Simulate Cloudflare ASSETS.fetch returning immutable Headers
+    const immutableAssetsEnv: WorkerEnv = {
+      ...env,
+      ASSETS: {
+        fetch: async () => {
+          const r = new Response('<html></html>', {
+            headers: { 'Content-Type': 'text/html', 'X-Frame-Options': 'SAMEORIGIN' },
+          })
+          Object.defineProperty(r, 'headers', {
+            value: new Proxy(r.headers, {
+              get(target, prop, receiver) {
+                if (prop === 'set' || prop === 'delete' || prop === 'append') {
+                  return () => {
+                    throw new TypeError("Can't modify immutable headers.")
+                  }
+                }
+                const v = Reflect.get(target, prop, receiver)
+                return typeof v === 'function' ? v.bind(target) : v
+              },
+            }),
+          })
+          return r
+        },
+      } as unknown as Fetcher,
+    }
+    const pageRes = await app.fetch(new Request('http://127.0.0.1:5189/'), immutableAssetsEnv)
+    expect(pageRes.status).toBe(200)
+    expect(pageRes.headers.get('X-Frame-Options')).toBeNull()
+    expect(pageRes.headers.get('Content-Security-Policy')).toContain('frame-ancestors')
+
+    // 2. Unauthenticated write refused (401)
+    const unauth = await app.fetch(
+      new Request('http://127.0.0.1:5189/api/world/world-main/edit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:5189' },
+        body: JSON.stringify({ diffs: [{ plane: 0, tx: 64, ty: 64, tile: TileId.LADDER_UP }] }),
+      }),
+      env,
+    )
+    expect(unauth.status).toBe(401)
+
+    // 3. Mint Bearer session token (zero cookies!)
+    const sessRes = await app.fetch(
+      new Request('http://127.0.0.1:5189/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:5189' },
+        body: JSON.stringify({ handle: 'ladder_hero', displayName: 'Ladder Hero' }),
+      }),
+      env,
+    )
+    expect(sessRes.status).toBe(200)
+    const sess = (await sessRes.json()) as { token: string; playerId: string; authenticated: boolean }
+    expect(sess.token.startsWith('fbs_')).toBe(true)
+    expect(sess.playerId.startsWith('guest:')).toBe(true)
+    expect(sess.authenticated).toBe(false)
+
+    // 4. Commit vertical ladder chunk diffs to D1 & verify Realtime publish!
+    const editRes = await app.fetch(
+      new Request('http://127.0.0.1:5189/api/world/world-main/edit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'http://127.0.0.1:5189',
+          Authorization: `Bearer ${sess.token}`,
+        },
+        body: JSON.stringify({
+          diffs: [
+            { plane: 0, tx: 60, ty: 62, tile: TileId.LADDER_UP },
+            { plane: 1, tx: 60, ty: 62, tile: TileId.LADDER_DOWN },
+            { plane: 1, tx: 61, ty: 62, tile: TileId.WOOD_FLOOR },
+          ],
+        }),
+      }),
+      env,
+    )
+    expect(editRes.status).toBe(200)
+    expect(published.length).toBe(1)
+    expect(published[0].room).toBe('world-main')
+    expect(published[0].event).toBe('tile_diff')
+
+    // 5. Fetch persisted world chunk snapshot & verify all 3 vertical diffs persisted!
+    const snapRes = await app.fetch(
+      new Request('http://127.0.0.1:5189/api/world/world-main'),
+      env,
+    )
+    const snap = (await snapRes.json()) as { revision: number; diffs: TileDiff[] }
+    expect(snap.revision).toBe(1)
+    expect(snap.diffs.length).toBe(3)
+    expect(snap.diffs.some((d) => d.plane === 1 && d.tile === TileId.LADDER_DOWN)).toBe(true)
+
+    // 6. Realtime ticket issuance with Bearer auth rewrites loopback websocket URL cleanly
+    const tickRes = await app.fetch(
+      new Request('http://127.0.0.1:5189/api/realtime/ticket', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'http://127.0.0.1:5189',
+          Authorization: `Bearer ${sess.token}`,
+        },
+        body: JSON.stringify({ room: 'room-K7M2' }),
+      }),
+      env,
+    )
+    expect(tickRes.status).toBe(200)
+    const ticket = (await tickRes.json()) as { websocketUrl: string }
+    expect(ticket.websocketUrl).toContain('ws://127.0.0.1:5189/.well-known/freebuff/realtime')
+
+    // 7. Submit score & feedback -> verify leaderboard & admin metrics
+    const scoreRes = await app.fetch(
+      new Request('http://127.0.0.1:5189/api/leaderboard', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'http://127.0.0.1:5189',
+          Authorization: `Bearer ${sess.token}`,
+        },
+        body: JSON.stringify({ board: 'global', score: 9999 }),
+      }),
+      env,
+    )
+    expect(scoreRes.status).toBe(200)
+
+    const lbRes = await app.fetch(
+      new Request('http://127.0.0.1:5189/api/leaderboard?board=global'),
+      env,
+    )
+    const lb = (await lbRes.json()) as { entries: Array<{ handle: string; score: number }> }
+    expect(lb.entries[0].handle).toBe('ladder_hero')
+    expect(lb.entries[0].score).toBe(9999)
+  })
+
+  test('GET /api/admin/metrics answers only when ADMIN_METRICS_SECRET is set and x-admin-secret matches it', async () => {
+    const app = createWorkerApp()
+    const read = (env: WorkerEnv, secret?: string) =>
+      app.fetch(
+        new Request('http://127.0.0.1:5189/api/admin/metrics', {
+          headers: secret ? { 'x-admin-secret': secret } : {},
+        }),
+        env,
+      )
+    const unset: WorkerEnv = {
+      APP_ORIGIN: 'http://127.0.0.1:5189',
+      DB: createTestD1(),
+      ASSETS: { fetch: async () => new Response('ok') } as unknown as Fetcher,
+    }
+    expect((await read(unset)).status).toBe(401)
+    expect((await read(unset, 'anything')).status).toBe(401)
+
+    const env: WorkerEnv = { ...unset, ADMIN_METRICS_SECRET: 'metrics-secret' }
+    expect((await read(env)).status).toBe(401)
+    expect((await read(env, 'wrong-secret')).status).toBe(401)
+    expect((await read(env, 'metrics-secre')).status).toBe(401)
+    const ok = await read(env, 'metrics-secret')
+    expect(ok.status).toBe(200)
+    expect(((await ok.json()) as { worlds: number }).worlds).toBe(0)
+  })
+
+  test('Realtime frames strictly respect <=12 KiB budget and deterministic host migration works', () => {
+    // Huge batch splits into <=12 KiB chunks cleanly
+    const manyDiffs: TileDiff[] = Array.from({ length: 400 }, (_, i) => ({
+      plane: 0,
+      tx: i % 128,
+      ty: Math.floor(i / 128),
+      tile: TileId.WOOD_FLOOR,
+    }))
+    const batches = chunkDiffsIntoFrames(manyDiffs, 42)
+    expect(batches.length).toBeGreaterThan(1)
+    for (const batch of batches) {
+      const encoded = encodeBoundedFrame('tile_diff', { kind: 'tile_diff', diffs: batch, rev: 42 })
+      expect(encoded).not.toBeNull()
+      expect(new TextEncoder().encode(encoded!).length).toBeLessThanOrEqual(MAX_FRAME_BYTES)
+    }
+
+    // Host election picks earliest joinedAt, tiebreaks lexicographically, and migrates when host leaves
+    const m1 = { connectionId: 'conn_b', userId: 'u1', data: { id: 'u1', handle: 'a', displayName: 'a', joinedAt: 1000, plane: 0 as const, score: 0 } }
+    const m2 = { connectionId: 'conn_a', userId: 'u2', data: { id: 'u2', handle: 'b', displayName: 'b', joinedAt: 1000, plane: 0 as const, score: 0 } }
+    const m3 = { connectionId: 'conn_c', userId: 'u3', data: { id: 'u3', handle: 'c', displayName: 'c', joinedAt: 2000, plane: 0 as const, score: 0 } }
+    expect(electHost([m1, m2, m3])).toBe('conn_a')
+    // Host disconnects -> instant deterministic migration to conn_b!
+    expect(electHost([m1, m3])).toBe('conn_b')
+  })
+
+  test('verifies RS256 bridge JWTs locked strictly to minicraft-skyward origin and rejects forged/other-site tokens', async () => {
+    const SITE_ORIGIN = 'https://minicraft-skyward.freebuff.site'
+    const OTHER_ORIGIN = 'https://knightfall.freebuff.site'
+    const toB64Url = (bytes: Uint8Array) => {
+      let s = ''
+      for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]!)
+      return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+    }
+    const pair = await crypto.subtle.generateKey(
+      {
+        name: 'RSASSA-PKCS1-v1_5',
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: 'SHA-256',
+      },
+      true,
+      ['sign', 'verify'],
+    )
+    const pub = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as PublicRsaJwk
+    const publicJwk: PublicRsaJwk = { kty: 'RSA', kid: 'mc-k1', use: 'sig', alg: 'RS256', n: pub.n, e: pub.e }
+
+    const signForAud = async (aud: string) => {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const head = toB64Url(
+        new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: FREEBUFF_GAME_TOKEN_TYP, kid: 'mc-k1' })),
+      )
+      const body = toB64Url(
+        new TextEncoder().encode(
+          JSON.stringify({
+            iss: FREEBUFF_GAME_TOKEN_ISSUER,
+            aud,
+            sub: 'pairwiseSub_Mini001',
+            postId: '33333333-3333-4333-8333-333333333333',
+            handle: 'sky_victor',
+            name: 'Sky Victor',
+            iat: nowSec - 10,
+            exp: nowSec + 890,
+          }),
+        ),
+      )
+      const input = new TextEncoder().encode(`${head}.${body}`)
+      const buf = new Uint8Array(new ArrayBuffer(input.byteLength))
+      buf.set(input)
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', pair.privateKey, buf)
+      return `${head}.${body}.${toB64Url(new Uint8Array(sig))}`
+    }
+
+    const app = createWorkerApp({ jwks: { keys: [publicJwk] } })
+    const env: WorkerEnv = {
+      APP_ORIGIN: SITE_ORIGIN,
+      DB: createTestD1(),
+      ASSETS: { fetch: async () => new Response('ok') } as unknown as Fetcher,
+    }
+
+    const validToken = await signForAud(SITE_ORIGIN)
+    const wrongSiteToken = await signForAud(OTHER_ORIGIN)
+
+    const okRes = await app.fetch(
+      new Request(`${SITE_ORIGIN}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: SITE_ORIGIN },
+        body: JSON.stringify({ bridgeToken: validToken }),
+      }),
+      env,
+    )
+    expect(okRes.status).toBe(200)
+    const ok = (await okRes.json()) as { playerId: string; authenticated: boolean; token: string }
+    expect(ok.playerId).toBe('fb:pairwiseSub_Mini001')
+    expect(ok.authenticated).toBe(true)
+    expect(ok.token.startsWith('fbs_')).toBe(true)
+
+    const wrongRes = await app.fetch(
+      new Request(`${SITE_ORIGIN}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: SITE_ORIGIN },
+        body: JSON.stringify({ bridgeToken: wrongSiteToken }),
+      }),
+      env,
+    )
+    expect(wrongRes.status).toBe(401)
+
+    const forgedRes = await app.fetch(
+      new Request(`${SITE_ORIGIN}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: SITE_ORIGIN },
+        body: JSON.stringify({ bridgeToken: 'a'.repeat(30) }),
+      }),
+      env,
+    )
+    expect(forgedRes.status).toBe(401)
+  })
+})

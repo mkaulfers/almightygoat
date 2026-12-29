@@ -1,0 +1,201 @@
+# Adventures of the Almighty
+
+Top-down survival crafting in a 16x16 pixel world. Chop, mine and craft better
+tools, build with ladders across 9 stacked planes (from the Abyss at -5 up to
+the Citadel at +3) and beat four multi-phase bosses. Modes: a tutorial,
+survival, creative and a 10-minute Score Rush, played solo, in the shared public
+world or in a private room with friends, with optional companion and rival
+bots. Canvas rendering with React for the menus, and a Hono Worker on Freebuff
+Sites with D1 and Sites Realtime.
+
+## Run it
+
+```sh
+bun install
+bun run dev   # Vite, the Worker, a local D1 and the realtime helper at http://127.0.0.1:5189
+```
+
+`vite.config.ts` starts the realtime helper (`freebuff-realtime/wrangler.jsonc`)
+inside the dev server, so one process is enough. Open the address Vite prints: locally the Worker accepts writes only from the
+page's own loopback origin.
+
+```sh
+bun run test        # bun test tests: world, crafting, bosses, bots, saves, leaderboards, Worker
+bun run typecheck
+bun run bench
+bun run build       # dist/client and dist/worker/index.js
+```
+
+## Remix it: where to change things
+
+Start with `src/game/engine.ts` (the game loop and rules) and
+`src/game/worldgen.ts` (how each plane is generated from a seed).
+
+- **Name and branding**: `index.html` (title, description, `theme-color`,
+  Open Graph tags), the title lockup in `src/ui/TitleOverlay.tsx` (`mb-logo`),
+  and the two UI themes (Forest and Meadow) as tokens at the top of
+  `src/index.css`. The game id is `VITE_GAME_ID` in `.env` (see
+  `.env.example`) for the client and `gameId` in `src/worker/index.ts`.
+- **Content**: tiles, planes and world size in `src/game/types.ts`; items and
+  tool tiers in `src/game/items.ts`; recipes in `src/game/recipes.ts`; bosses
+  and their drops in `src/game/bosses.ts`; quests in `src/game/quests.ts`; bot
+  roster and trader offers in `src/game/bots.ts`.
+- **Balance**: tool damage, mining speed and durability (`TIER_STATS` in
+  `src/game/items.ts`), stamina and the Score Rush length
+  (`SCORE_RUSH_DURATION_SEC`) in `src/game/engine.ts`.
+- **Art and sound**: every sprite is drawn in code in `src/assets/sprites.ts`
+  from the colours in `src/assets/palette.ts`; sounds are synthesised in
+  `src/assets/audio.ts`. Fonts are in `public/fonts/`.
+
+## Saves, leaderboards and accounts
+
+The Worker (`src/worker/index.ts`) creates its D1 tables on first use:
+`player_profiles`, `world_saves` (up to 16 world slots a player, 600 KB each),
+`worlds` and `world_chunks` (tile edits to shared worlds), `scores`,
+`guest_merges`, `feedback`, `telemetry_events` and `bot_stats`, plus
+`fb_game_sessions` from `src/worker/verify-game-token.ts`. Saves are kept in
+localStorage as well and the two copies merge (`src/net/progress.ts`).
+
+Boards are defined in `src/game/leaderboards.ts`, read by both the Worker and
+the home screen: best survival score (`global`, up to 2,000,000), best Score
+Rush (`score_rush`, up to 60,000), bosses defeated (`bosses`, up to 4), deepest
+plane (`depth`, up to 5) and days survived (`days`, up to 20,000). Values out
+of range are refused; each player keeps one best row per board.
+
+Accounts use the `fb-game-v1` bridge in `src/sdk/freebuff-game-sdk.ts`. Inside
+Freebuff Community the Worker verifies the bridge token (`POST /api/session`)
+and the player is `fb:<sub>` under their Freebuff handle. Elsewhere the player
+is a guest whose session token is stored in localStorage and renewed on each
+visit (30 days), so the guest keeps the same id. The first time that browser
+plays signed in, `/api/session` merges the guest into the account once
+(`src/worker/merge-guest.ts`): the profile merges, each world keeps the
+longer-played copy, and leaderboard bests move over.
+
+Deploying to Freebuff Sites creates the D1 database declared in
+`wrangler.jsonc` and sets `APP_ORIGIN`; the game needs no keys or secrets.
+`GET /api/admin/metrics` answers only when the `ADMIN_METRICS_SECRET` secret is set
+and the request's `x-admin-secret` header matches it; otherwise it returns 401.
+
+## Multiplayer
+
+Worlds are realtime rooms: the shared public world is `world-main` and private
+worlds are `room-<CODE>` (the Worker accepts names matching `ROOM_RE`). Each
+world's terrain comes from a seed derived from its name, and every tile edit is
+sent to `POST /api/world/:id/edit`, stored as chunk patches in D1 and published
+to the room as `tile_diff`; a joiner loads the patches with
+`GET /api/world/:id`. Players send their position about 10 times a second, and
+the elected host (`electHost` in `src/net/protocol.ts`) broadcasts a world
+keyframe every 2.5 s for bosses and time of day (`src/net/multiplayer.ts`).
+
+A remix should keep the ticket route `POST /api/realtime/ticket`, the room name
+pattern, frames under 12 KB, and `freebuff-realtime/worker.js` as a local
+helper only (never deploy it as the site's Worker).
+
+## Deploying
+
+Build, then publish with Freebuff Sites using `deploy.json` (the Worker at
+`dist/worker/index.js`, assets in `dist/client`, realtime on).
+
+### Docker on Vultr (self-hosted)
+
+`Dockerfile` builds the client and runs a Bun server (`src/server/index.ts`)
+that serves `dist/client`, runs the same Hono app with SQLite in place of D1
+(`src/server/d1-sqlite.ts`), and handles realtime rooms in the same process
+(`src/server/realtime.ts`). The SQLite file lives in `/data`.
+
+```sh
+docker build \
+  --build-arg VITE_DISCORD_CLIENT_ID=<client id or empty> \
+  --build-arg VITE_SITE_URL=https://game.example.com/ \
+  -t almighty-game .
+
+docker run -d --name almighty-game --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 \
+  -v almighty-data:/data \
+  -e APP_ORIGIN=https://game.example.com \
+  -e DISCORD_CLIENT_ID=<client id or empty> \
+  -e DISCORD_CLIENT_SECRET=<client secret or empty> \
+  almighty-game
+```
+
+Set `APP_ORIGIN` to your public HTTPS origin. The Worker refuses writes from
+other origins. Put Caddy in front for HTTPS (`/etc/caddy/Caddyfile`):
+
+```
+game.example.com {
+	reverse_proxy 127.0.0.1:3000
+}
+```
+
+On Vultr, create a server, install Docker and Caddy, open ports 80 and 443 in
+the Vultr firewall, and point your domain at the server IP. For Discord
+Activity, set the URL Mapping target to `game.example.com` (no `https://`).
+`vultr/setup-debian-docker.sh` does the base setup on a fresh Debian server:
+Docker, ufw (22/80/443 only), fail2ban, automatic updates, SSH key-only login
+and a non-root `deploy` user.
+
+### Deploy with git push
+
+`compose.yaml` runs the container on `127.0.0.1:3000` with a named volume for
+`/data`. The server can pull the code itself: push `main` to the `vultr` remote
+and a post-receive hook checks the code out in `/srv/almighty-game`, rebuilds
+the image and restarts the container.
+
+One-time setup, run on your computer (needs SSH root access with the key
+`~/.ssh/vultr_debian`, Caddy on the server, and a local `.env`):
+
+```sh
+vultr/setup-git-deploy.sh 203.0.113.10
+# or with a domain whose DNS points at the server:
+SITE_URL=https://game.example.com vultr/setup-git-deploy.sh 203.0.113.10
+```
+
+The script creates the bare repo `/srv/git/almighty-game.git`, installs the hook
+from `vultr/post-receive.sh`, writes `/srv/almighty-game/.env` (a copy of your
+local `.env` plus `APP_ORIGIN` and `VITE_SITE_URL`), writes
+`/etc/caddy/Caddyfile`, and adds the git remote `vultr`. Deploy after that with:
+
+```sh
+git push vultr main
+```
+
+The push prints the build log and waits until the app answers. Caddy serves
+HTTPS on port 443 and proxies to `127.0.0.1:3000`. With only an IP address,
+Caddy gets a short-lived Let's Encrypt certificate for that IP. The setup
+script keeps an existing server `.env`; edit it by hand to change secrets or
+`APP_ORIGIN`.
+
+Notes: rooms live in the memory of one container, so run one container for
+live multiplayer. Local check: `bun run build && bun run start`, then open
+`http://127.0.0.1:3000`. The Discord proxy origin still cannot join realtime
+rooms (the socket origin check uses `APP_ORIGIN`).
+
+## Discord Activity
+
+The game connects to the Discord Embedded App SDK (`src/sdk/discord.ts`) only
+when it runs inside a Discord Activity (the URL has a `frame_id` param). There
+it calls `ready()`, signs the player in with the `identify` scope through
+`POST /api/discord/token` (the Worker swaps the code for a token, so the client
+secret never reaches the browser), plays under their Discord name and avatar,
+and fills the private room code with a code made from the voice channel id.
+Outside Discord nothing changes.
+
+Setup:
+
+1. In the Discord Developer Portal create an application and note its Client
+   ID and Client Secret.
+2. Copy `.env.example` to `.env` and set `VITE_DISCORD_CLIENT_ID` to the
+   Client ID. Vite loads `.env` for `bun run dev` and `bun run build`. Set the
+   Worker variables `DISCORD_CLIENT_ID` and the secret `DISCORD_CLIENT_SECRET`
+   on the Freebuff Sites deployment. Without them the token route returns 503
+   and Discord login is skipped.
+3. Under **Activities**, turn on **Embedded App** and add a URL Mapping with
+   prefix `/` and target your deployed host (no `https://`).
+4. Install the app to a server (`applications.commands` scope) and launch it
+   from a voice channel's Activities button.
+
+The Worker allows writes from `https://<client id>.discordsays.com` (the
+Discord proxy origin) and allows `discord.com` and `*.discordsays.com` as
+frame ancestors. The Freebuff realtime room server still only accepts the
+site's own origin, so live multiplayer sync through it does not work inside
+the Discord proxy yet.
