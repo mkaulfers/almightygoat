@@ -48,20 +48,57 @@ jobs:
         env:
           SSH_KEY: ${{ secrets.VULTR_SSH_KEY }}
           TARGET_SHA: ${{ github.sha }}
+          # Fingerprint of the server's restricted deploy key (~/.ssh/almighty_actions.pub).
+          # Update this line if you rotate the deploy key.
+          DEPLOY_KEY_FPR: SHA256:41kZjsCWsSet5T3tFemUuiI2xST3CIplAd2o6c0Af/U
         run: |
           set -euo pipefail
           if [ -z "$SSH_KEY" ]; then
             echo "::error::Repository secret VULTR_SSH_KEY is missing. Add it in Settings > Secrets and variables > Actions."
             exit 1
           fi
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/vultr_deploy
-          chmod 600 ~/.ssh/vultr_deploy
+          install -m 700 -d "$HOME/.ssh"
+          KEY_FILE="$HOME/.ssh/vultr_deploy"
+          # Accept the private key even when it was pasted through a browser or an editor:
+          # drop CR line endings, turn literal \n into real lines, drop wrapping quotes and
+          # backticks, trim spaces, then keep only the BEGIN..END OpenSSH private key block.
+          cleaned="${SSH_KEY//$'\r'/}"
+          cleaned="${cleaned//\\n/$'\n'}"
+          printf '%s\n' "$cleaned" \
+            | tr -d "\"'\`" \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+            | sed -n '/^-----BEGIN OPENSSH PRIVATE KEY-----$/,/^-----END OPENSSH PRIVATE KEY-----$/p' \
+            > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          # A malformed secret would otherwise only show "Permission denied (publickey)".
+          # -P '' makes an encrypted key fail at once instead of waiting for a passphrase.
+          if [ ! -s "$KEY_FILE" ] || ! ssh-keygen -y -P '' -f "$KEY_FILE" < /dev/null > "$KEY_FILE.pub" 2> "$KEY_FILE.err"; then
+            echo "::error::The VULTR_SSH_KEY secret is not a passphrase-free OpenSSH private key. Its value must be the full text of ~/.ssh/almighty_actions (the private key file, not ~/.ssh/almighty_actions.pub): from -----BEGIN OPENSSH PRIVATE KEY----- to -----END OPENSSH PRIVATE KEY-----."
+            if [ -s "$KEY_FILE.err" ]; then sed 's/^/key error: /' "$KEY_FILE.err"; fi
+            exit 1
+          fi
+          KEY_FPR="$(ssh-keygen -lf "$KEY_FILE.pub" | awk '{print $2}')"
+          echo "Deploy key from VULTR_SSH_KEY: $KEY_FPR"
+          if [ "$KEY_FPR" != "$DEPLOY_KEY_FPR" ]; then
+            echo "::error::VULTR_SSH_KEY holds a different key ($KEY_FPR). The server accepts the deploy key with fingerprint $DEPLOY_KEY_FPR. Re-set the secret with the contents of ~/.ssh/almighty_actions; if you rotated the deploy key on purpose, also update DEPLOY_KEY_FPR in .github/workflows/deploy.yml and push again."
+            exit 1
+          fi
+
           # Pin the server's ed25519 host key so the key only goes to this server.
-          echo "95.179.178.176 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBKVP+nL+huZf/8AC/sEO9nCoVwrMzJ75Fycfm6zYE7s" > ~/.ssh/known_hosts
-          ssh -i ~/.ssh/vultr_deploy \
+          echo "95.179.178.176 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBKVP+nL+huZf/8AC/sEO9nCoVwrMzJ75Fycfm6zYE7s" > "$HOME/.ssh/known_hosts"
+          set +e
+          ssh -i "$KEY_FILE" \
             -o IdentitiesOnly=yes \
+            -o PreferredAuthentications=publickey \
+            -o BatchMode=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=20 \
             deploy@95.179.178.176 "deploy $TARGET_SHA"
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Deploy failed (exit $status). The output above shows the reason from the server. On 'Permission denied (publickey)', the public key of ~/.ssh/almighty_actions is not in /home/deploy/.ssh/authorized_keys on 95.179.178.176. On 'not the head of origin/main', the server main is already at a newer commit, so push again."
+            exit "$status"
+          fi

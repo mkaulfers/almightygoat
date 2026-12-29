@@ -187,7 +187,21 @@ gh secret set VULTR_SSH_KEY -R samsrose/almightygoat < ~/.ssh/almighty_actions
 ```
 
 or on GitHub: **Settings > Secrets and variables > Actions > New repository
-secret**. Push to `main` to deploy. The workflow pins the server's SSH host
+secret**. The value is the whole file `~/.ssh/almighty_actions`, from the line
+`-----BEGIN OPENSSH PRIVATE KEY-----` to the line
+`-----END OPENSSH PRIVATE KEY-----`. It must be the private key, not
+`~/.ssh/almighty_actions.pub`.
+
+Before SSH, the deploy job cleans common paste damage from the secret (line
+endings, literal `\n`, spaces, wrapping quotes, code fences), checks that it
+parses as a passphrase-free OpenSSH private key with `ssh-keygen -y`, and
+checks that its fingerprint is the server deploy key (`DEPLOY_KEY_FPR` in the
+workflow). A malformed or wrong secret fails with a clear message instead of
+only `Permission denied (publickey)`. If you rotate the deploy key, update
+`DEPLOY_KEY_FPR` in the workflow too. Re-running an old failed workflow run
+uses the old workflow file, so push a commit to run the checks again.
+
+Push to `main` to deploy. The workflow pins the server's SSH host
 key, and the repo is public, so the server needs no GitHub credentials. If the
 secret is missing, the deploy job fails with a clear message; the build job
 still runs. Bun is pinned to 1.4.5 in both the workflow and the `Dockerfile`,
