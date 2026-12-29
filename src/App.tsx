@@ -8,7 +8,7 @@ import type { FurnitureEntity, GameMode, StationType } from './game/types'
 import { isPrivateSlot, restoreWorld, slotFor, type WorldSave } from './game/save'
 import { MultiplayerClient, type ConnectionStatus } from './net/multiplayer'
 import { progress } from './net/progress'
-import { connectDiscord, discordRoomCode, type DiscordIdentity } from './sdk/discord'
+import { connectDiscord, discordRoomCode, isInDiscordActivity, type DiscordIdentity } from './sdk/discord'
 import { gameSdk, type BridgeInitState } from './sdk/freebuff-game-sdk'
 import { FeedbackModal } from './ui/FeedbackModal'
 import { Hud, type ActivePanel } from './ui/Hud'
@@ -133,6 +133,11 @@ export function App() {
   const [sdkState, setSdkState] = useState<BridgeInitState>(() => gameSdk.getState())
   const [discordUser, setDiscordUser] = useState<DiscordIdentity | null>(null)
   const discordNameRef = useRef<string | null>(null)
+  // Inside a Discord Activity the game name is always the Discord name; there is no name choice.
+  const [inDiscord] = useState(() => isInDiscordActivity())
+  const [discordStatus, setDiscordStatus] = useState<'connecting' | 'ready' | 'failed'>(() =>
+    isInDiscordActivity() ? 'connecting' : 'ready',
+  )
   const [started, setStarted] = useState(false)
   const [panel, setPanel] = useState<ActivePanel>(null)
   const [station, setStation] = useState<StationType>('hand')
@@ -222,7 +227,10 @@ export function App() {
     })
     // Inside a Discord Activity: sign in with Discord and play under that name.
     void connectDiscord().then(async (du) => {
-      if (!du) return
+      if (!du) {
+        if (isInDiscordActivity()) setDiscordStatus('failed')
+        return
+      }
       setDiscordUser(du)
       discordNameRef.current = du.name
       if (!gameSdk.getState().player.authenticated) {
@@ -234,6 +242,7 @@ export function App() {
         gameSdk.getState().player.handle,
         du.name,
       )
+      setDiscordStatus('ready')
     })
     return () => {
       unsub()
@@ -846,6 +855,16 @@ export function App() {
     }
   }
 
+  // In Discord the name field stays locked to the Discord name. While the sign-in is
+  // running, the start buttons wait so no game starts under an old guest name.
+  const discordPending = inDiscord && discordUser === null && discordStatus === 'connecting'
+  const titleNameFromDiscord = inDiscord || discordUser !== null
+  const titleName =
+    discordUser?.name ??
+    (discordPending
+      ? 'Signing in…'
+      : sdkState.player.displayName)
+
   return (
     <div style={{ width: '100vw', height: '100vh', position: 'relative', overflow: 'hidden' }}>
       <canvas
@@ -865,10 +884,10 @@ export function App() {
 
       {!started && engine && (
         <TitleOverlay
-          playerName={discordUser?.name ?? sdkState.player.displayName}
+          playerName={titleName}
           nameFromFreebuff={sdkState.player.authenticated}
           profile={progress.profile}
-          loadingSlot={loadingWorld}
+          loadingSlot={loadingWorld ?? (discordPending ? 'discord' : null)}
           boardsKey={`${sdkState.ready ? sdkState.player.userId : 'anon'}:${progress.scoresVersion}`}
           initialRoom={
             sdkState.params.room
@@ -877,7 +896,7 @@ export function App() {
                 ? `room-${discordRoomCode(discordUser?.channelId)}`
                 : undefined
           }
-          nameFromDiscord={discordUser !== null}
+          nameFromDiscord={titleNameFromDiscord}
           avatarUrl={discordUser?.avatarUrl ?? null}
           initialMode={
             sdkState.params.mode === 'score_rush' ||
@@ -893,7 +912,9 @@ export function App() {
           onPlayPrivate={(code, mode, bots) =>
             startMultiplayerSession(`room-${code}`, mode, bots)
           }
-          onChangeName={(name) => void gameSdk.setDisplayName(name)}
+          onChangeName={(name) => {
+            if (!titleNameFromDiscord) void gameSdk.setDisplayName(name)
+          }}
           onRequestFullscreen={() => gameSdk.requestFullscreen('inline')}
         />
       )}

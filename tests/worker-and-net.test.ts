@@ -7,6 +7,7 @@ import {
 } from '../src/net/protocol'
 import { TileId, type TileDiff } from '../src/game/types'
 import { createWorkerApp, type WorkerEnv } from '../src/worker/index'
+import { REALTIME_PATH, RealtimeHub } from '../src/server/realtime'
 import {
   FREEBUFF_GAME_TOKEN_ISSUER,
   FREEBUFF_GAME_TOKEN_TYP,
@@ -234,6 +235,164 @@ describe('Worker Bearer Auth, Framing Headers, D1 Chunk Persistence & Realtime P
     expect(electHost([m1, m2, m3])).toBe('conn_a')
     // Host disconnects -> instant deterministic migration to conn_b!
     expect(electHost([m1, m3])).toBe('conn_b')
+  })
+
+  test('Discord Activity proxy origin can mint sessions, write and get realtime tickets bound to the Discord origin', async () => {
+    const app = createWorkerApp()
+    const CLIENT_ID = '123456789012345678'
+    const SITE = 'https://95.179.178.176'
+    const DISCORD_ORIGIN = `https://${CLIENT_ID}.discordsays.com`
+    const ticketRequests: Array<Record<string, unknown>> = []
+    const env: WorkerEnv = {
+      APP_ORIGIN: SITE,
+      DISCORD_CLIENT_ID: CLIENT_ID,
+      DISCORD_CLIENT_SECRET: 'secret',
+      DB: createTestD1(),
+      ASSETS: { fetch: async () => new Response('ok') } as unknown as Fetcher,
+      REALTIME: {
+        idFromName: (n: string) => n,
+        get: () => ({
+          fetch: async (req: Request) => {
+            const url = new URL(req.url)
+            const body = (await req.json()) as Record<string, unknown>
+            if (url.pathname === '/ticket') {
+              ticketRequests.push(body)
+              const origin = String(body.origin)
+              return Response.json({
+                ticket: 'b'.repeat(64),
+                expiresAt: Date.now() + 30_000,
+                websocketUrl: `${origin.replace(/^http/, 'ws')}/.well-known/freebuff/realtime?ticket=${'b'.repeat(64)}`,
+              })
+            }
+            return Response.json({ ok: true })
+          },
+        }),
+      } as unknown as DurableObjectNamespace,
+    }
+
+    // 1. A Discord user opens the Activity: session is minted with the Discord name.
+    const sessRes = await app.fetch(
+      new Request(`${SITE}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: DISCORD_ORIGIN },
+        body: JSON.stringify({ handle: 'goatlord', displayName: 'Goat Lord' }),
+      }),
+      env,
+    )
+    expect(sessRes.status).toBe(200)
+    const sess = (await sessRes.json()) as { token: string; displayName: string; playerId: string }
+    expect(sess.displayName).toBe('Goat Lord')
+    expect(sess.playerId.startsWith('guest:')).toBe(true)
+    const auth = { Authorization: `Bearer ${sess.token}`, 'Content-Type': 'application/json' }
+
+    // 2. Writes through the Discord proxy are accepted; other origins are refused.
+    const editRes = await app.fetch(
+      new Request(`${SITE}/api/world/world-main/edit`, {
+        method: 'POST',
+        headers: { ...auth, Origin: DISCORD_ORIGIN },
+        body: JSON.stringify({ diffs: [{ plane: 0, tx: 16, ty: 16, tile: TileId.WOOD_FLOOR }] }),
+      }),
+      env,
+    )
+    expect(editRes.status).toBe(200)
+    const otherDiscordRes = await app.fetch(
+      new Request(`${SITE}/api/world/world-main/edit`, {
+        method: 'POST',
+        headers: { ...auth, Origin: 'https://999999999999999999.discordsays.com' },
+        body: JSON.stringify({ diffs: [{ plane: 0, tx: 17, ty: 16, tile: TileId.WOOD_FLOOR }] }),
+      }),
+      env,
+    )
+    expect(otherDiscordRes.status).toBe(403)
+    const evilRes = await app.fetch(
+      new Request(`${SITE}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ displayName: 'Mallory' }),
+      }),
+      env,
+    )
+    expect(evilRes.status).toBe(403)
+
+    // 3. The realtime ticket is bound to the Discord proxy origin, so the WebSocket
+    //    reconnects through the proxy instead of straight to the site origin.
+    const tickRes = await app.fetch(
+      new Request(`${SITE}/api/realtime/ticket`, {
+        method: 'POST',
+        headers: { ...auth, Origin: DISCORD_ORIGIN },
+        body: JSON.stringify({ room: 'room-GOAT1' }),
+      }),
+      env,
+    )
+    expect(tickRes.status).toBe(200)
+    expect(ticketRequests.length).toBe(1)
+    expect(ticketRequests[0]!.origin).toBe(DISCORD_ORIGIN)
+    expect(ticketRequests[0]!.userId).toBe(sess.playerId)
+    const ticket = (await tickRes.json()) as { websocketUrl: string }
+    expect(ticket.websocketUrl.startsWith(`wss://${CLIENT_ID}.discordsays.com/.well-known/freebuff/realtime?ticket=`)).toBe(true)
+
+    // 4. Without a configured Discord client id the proxy origin is just another origin.
+    const noDiscord = await app.fetch(
+      new Request(`${SITE}/api/realtime/ticket`, {
+        method: 'POST',
+        headers: { ...auth, Origin: DISCORD_ORIGIN },
+        body: JSON.stringify({ room: 'room-GOAT1' }),
+      }),
+      { ...env, DISCORD_CLIENT_ID: undefined },
+    )
+    expect(noDiscord.status).toBe(403)
+  })
+
+  test('self-hosted realtime hub accepts the ticket origin on WebSocket upgrade (Discord proxy path)', async () => {
+    const hub = new RealtimeHub()
+    const CLIENT_ID = '123456789012345678'
+    const SITE = 'https://95.179.178.176'
+    const DISCORD_ORIGIN = `https://${CLIENT_ID}.discordsays.com`
+    const ns = hub.namespace()
+
+    // The worker asks the hub for a ticket bound to the Discord proxy origin.
+    const res = await ns.get().fetch(
+      new Request('https://realtime/ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room: 'room-GOAT1',
+          userId: 'guest:goatlord',
+          origin: DISCORD_ORIGIN,
+          publish: true,
+          presence: true,
+        }),
+      }),
+    )
+    expect(res.status).toBe(200)
+    const { ticket, websocketUrl } = (await res.json()) as { ticket: string; websocketUrl: string }
+    expect(websocketUrl.startsWith(`wss://${CLIENT_ID}.discordsays.com${REALTIME_PATH}?ticket=`)).toBe(true)
+    expect(websocketUrl).not.toContain(SITE)
+
+    // The browser connects through the Discord proxy, so only the Discord origin may upgrade.
+    let upgraded = false
+    const fakeServer = {
+      upgrade: () => {
+        upgraded = true
+        return true
+      },
+    }
+    const upgradeUrl = websocketUrl.replace(/^wss:/, 'https:')
+    const wrongOrigin = await hub.upgrade(
+      new Request(upgradeUrl, { headers: { upgrade: 'websocket', origin: SITE } }),
+      fakeServer,
+    )
+    expect(wrongOrigin?.status).toBe(403)
+    expect(upgraded).toBe(false)
+
+    const ok = await hub.upgrade(
+      new Request(upgradeUrl, { headers: { upgrade: 'websocket', origin: DISCORD_ORIGIN } }),
+      fakeServer,
+    )
+    expect(ok).toBeUndefined()
+    expect(upgraded).toBe(true)
+    expect(ticket.length).toBe(64)
+    hub.stop()
   })
 
   test('verifies RS256 bridge JWTs locked strictly to minicraft-skyward origin and rejects forged/other-site tokens', async () => {

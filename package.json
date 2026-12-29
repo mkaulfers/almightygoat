@@ -10,7 +10,8 @@
     "build": "vite build && node scripts/postbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "bun test tests",
-    "bench": "bun scripts/bench.ts"
+    "bench": "bun scripts/bench.ts",
+    "deploy": "ssh vultr-docker almighty-deploy"
   },
   "dependencies": {
     "@discord/embedded-app-sdk": "^2.5.0",

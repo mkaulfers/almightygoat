@@ -374,7 +374,11 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       return c.json({ error: 'Invalid room name.' }, 400)
     }
 
-    const origin = resolveExpectedOrigin(c.req.raw, c.env)
+    // Inside a Discord Activity the ticket belongs to the Discord proxy origin, so the
+    // WebSocket reconnects through https://<client id>.discordsays.com like every other call.
+    const origin =
+      discordActivityOrigin(c.req.raw, c.env.DISCORD_CLIENT_ID) ??
+      resolveExpectedOrigin(c.req.raw, c.env)
     if (!origin) return c.json({ error: 'Untrusted site origin.' }, 403)
 
     let ticket

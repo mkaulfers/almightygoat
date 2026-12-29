@@ -136,8 +136,9 @@ login and a non-root `deploy` user.
 
 Notes: rooms live in the memory of one container, so run one container for
 live multiplayer. Local check: `bun run build && bun run start`, then open
-`http://127.0.0.1:3000`. The Discord proxy origin still cannot join realtime
-rooms (the socket origin check uses `APP_ORIGIN`).
+`http://127.0.0.1:3000`. Inside the Discord Activity proxy, API writes and
+realtime tickets are allowed from `https://<client id>.discordsays.com` when
+`DISCORD_CLIENT_ID` is set on the server.
 
 ### Deploy from GitHub with GitHub Actions
 
@@ -208,30 +209,51 @@ or run the manual deploy.
 
 ## Discord Activity
 
-The game connects to the Discord Embedded App SDK (`src/sdk/discord.ts`) only
-when it runs inside a Discord Activity (the URL has a `frame_id` param). There
-it calls `ready()`, signs the player in with the `identify` scope through
-`POST /api/discord/token` (the Worker swaps the code for a token, so the client
-secret never reaches the browser), plays under their Discord name and avatar,
-and fills the private room code with a code made from the voice channel id.
-Outside Discord nothing changes.
+The game runs as a Discord Embedded App (Activity). When the page is loaded
+inside Discord (the URL has a `frame_id` param), `src/sdk/discord.ts` connects
+with the Discord Embedded App SDK, signs the player in with the `identify`
+scope and plays under their Discord name and avatar:
 
-Setup:
+- **The Discord name is the game name.** Inside Discord the name field is
+  read-only and shows the Discord display name (`global_name`, else
+  `username`). It is copied into the game identity and the guest session, so
+  other players and the leaderboards show it. The start buttons wait while
+  Discord sign-in runs, so a game never starts under an old guest name.
+  Outside Discord, guests still pick their own name.
+- **Private rooms from the voice channel.** The room code comes from the
+  Discord channel id, so friends in the same voice channel land in one world.
+- **Realtime through the Discord proxy.** API writes and realtime tickets from
+  `https://<client id>.discordsays.com` are accepted, and tickets are bound to
+  that Discord origin, so the WebSocket runs through the same proxy.
+- `POST /api/discord/token` swaps the OAuth code for an access token on the
+  server, so the client secret never reaches the browser.
 
-1. In the Discord Developer Portal create an application and note its Client
-   ID and Client Secret.
-2. Copy `.env.example` to `.env` and set `VITE_DISCORD_CLIENT_ID` to the
-   Client ID. Vite loads `.env` for `bun run dev` and `bun run build`. Set the
-   Worker variables `DISCORD_CLIENT_ID` and the secret `DISCORD_CLIENT_SECRET`
-   on the Freebuff Sites deployment. Without them the token route returns 503
-   and Discord login is skipped.
-3. Under **Activities**, turn on **Embedded App** and add a URL Mapping with
-   prefix `/` and target your deployed host (no `https://`).
-4. Install the app to a server (`applications.commands` scope) and launch it
-   from a voice channel's Activities button.
+### Vultr deployment
 
-The Worker allows writes from `https://<client id>.discordsays.com` (the
-Discord proxy origin) and allows `discord.com` and `*.discordsays.com` as
-frame ancestors. The Freebuff realtime room server still only accepts the
-site's own origin, so live multiplayer sync through it does not work inside
-the Discord proxy yet.
+The server `.env` (`/srv/almighty-game/.env`) needs:
+
+- `VITE_DISCORD_CLIENT_ID` — Discord Client ID; baked into the browser bundle
+  at Docker build time (also passed as the build arg in `compose.yaml`).
+- `DISCORD_CLIENT_ID` — the same Client ID, used at runtime to accept the
+  Discord proxy origin.
+- `DISCORD_CLIENT_SECRET` — Discord Client Secret, used by `/api/discord/token`.
+
+`vultr/setup-git-deploy.sh` writes these from your local `.env` (it copies
+`VITE_DISCORD_CLIENT_ID` into both ID variables). After changing the Client ID,
+redeploy (push to `main` or run `ssh vultr-docker almighty-deploy`).
+
+### Discord Developer Portal
+
+1. Create an application (or open the existing one) and note its Client ID and
+   Client Secret. Put them in `.env` as shown in `.env.example`.
+2. Under **Activities**, turn on **Embedded App**.
+3. Add a URL Mapping with prefix `/` and target your deployed host without
+   `https://` (for example `game.example.com`; the Vultr IP
+   `95.179.178.176` also works if Discord accepts an IP target).
+4. Install the app to a server and launch it from a voice channel's
+   Activities button. The game opens inside Discord and the player's Discord
+   name becomes their character name.
+
+Discord embeds the page from `https://<client id>.discordsays.com` inside
+`discord.com`; the server sends `frame-ancestors` for `discord.com` and
+`*.discordsays.com` and no `X-Frame-Options`.
