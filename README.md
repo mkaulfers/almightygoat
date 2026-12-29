@@ -139,16 +139,27 @@ live multiplayer. Local check: `bun run build && bun run start`, then open
 `http://127.0.0.1:3000`. The Discord proxy origin still cannot join realtime
 rooms (the socket origin check uses `APP_ORIGIN`).
 
-### Deploy with git push
+### Deploy from GitHub with GitHub Actions
+
+The server pulls code only from GitHub (`https://github.com/samsrose/almightygoat.git`,
+public). Pushing to `main` on GitHub runs `.github/workflows/deploy.yml`:
+
+1. **build** (on GitHub): `bun install --frozen-lockfile`, `bun run typecheck`,
+   `bun run test`, `bun run build`. If any step fails, nothing deploys.
+2. **deploy**: logs in to the server as `deploy` with a restricted SSH key and
+   runs `deploy <commit-sha>`. `/usr/local/bin/almighty-deploy` (a root-owned
+   copy of `vultr/deploy-on-server.sh`) then fetches `main` from GitHub, checks
+   that the commit is part of `origin/main`, checks it out in
+   `/srv/almighty-game`, rebuilds the image with `compose.yaml` and waits until
+   the app answers. If the build or start fails, the old container keeps
+   running and the checkout moves back.
 
 `compose.yaml` runs the container on `127.0.0.1:3000` with a named volume for
-`/data`. The server pulls the code itself: push `main` to the `vultr` remote
-and a post-receive hook checks the code out in `/srv/almighty-game`, rebuilds
-the image and restarts the container. If the build or start fails, the hook
-resets the checkout to the previous commit and the old container keeps running.
+`/data`. There is no push-to-deploy git repo on the server: the only deploy
+path is the pull script, which always points `origin` at the GitHub URL.
 
 One-time setup, run on your computer. It needs SSH root access with the key
-`~/.ssh/vultr_debian` (or set `SSH_KEY=...`), Caddy and Docker on the server
+`~/.ssh/vultr_debian` (or set `SSH_KEY=...`), Docker and Caddy on the server
 (`vultr/setup-debian-docker.sh` installs them), and a local `.env`:
 
 ```sh
@@ -157,27 +168,33 @@ vultr/setup-git-deploy.sh 203.0.113.10
 SITE_URL=https://game.example.com vultr/setup-git-deploy.sh 203.0.113.10
 ```
 
-The script creates the bare repo `/srv/git/almighty-game.git`, installs the hook
-from `vultr/post-receive.sh`, writes `/srv/almighty-game/.env` (a copy of your
-local `.env` plus `APP_ORIGIN` and `VITE_SITE_URL`, see
-`vultr/server.env.example`), writes `/etc/caddy/Caddyfile`, and adds the git
-remote `vultr` (`ssh://deploy@SERVER/srv/git/almighty-game.git`) with
-`core.sshCommand` set to that key. Running it again for another address updates
-the Caddyfile, the two site lines in the server `.env` and the remote; if the
-site address changed and the app is already deployed, it rebuilds the container.
+The script creates an SSH key pair `~/.ssh/almighty_actions`, clones the GitHub
+repo into `/srv/almighty-game`, installs the root-owned deploy command, adds
+the public key to `deploy`'s `authorized_keys` with a forced command (it can
+only run `deploy`), writes `/srv/almighty-game/.env` (from your local `.env`
+plus `APP_ORIGIN` and `VITE_SITE_URL`, see `vultr/server.env.example`), writes
+`/etc/caddy/Caddyfile`, and removes the old push remote. Running it again with
+another `SITE_URL` updates Caddy, the two site lines in the server `.env` and
+rebuilds the app if the address changed.
 
-Deploy with:
+Then add the private key as a repository secret named `VULTR_SSH_KEY`:
 
 ```sh
-git push vultr main
+gh secret set VULTR_SSH_KEY -R samsrose/almightygoat < ~/.ssh/almighty_actions
 ```
 
-The push prints the build log and waits until the app answers. Caddy serves
-HTTPS on port 443 and proxies to `127.0.0.1:3000`. With only an IP address,
-Caddy gets a 6-day Let's Encrypt certificate for that IP and renews it
-automatically; keep ports 80 and 443 open so renewal works. Edit the server
-`.env` by hand to change secrets, then push again (or run
-`docker compose up -d --build` in `/srv/almighty-game`).
+or on GitHub: **Settings > Secrets and variables > Actions > New repository
+secret**. Push to `main` to deploy. The workflow pins the server's SSH host
+key, and the repo is public, so the server needs no GitHub credentials. If the
+secret is missing, the deploy job fails with a clear message; the build job
+still runs.
+
+Caddy serves HTTPS on port 443 and proxies to `127.0.0.1:3000`. With only an IP
+address, Caddy gets a 6-day Let's Encrypt certificate for that IP and renews it
+automatically; keep ports 80 and 443 open so renewal works. To deploy by hand
+(without CI), run `ssh vultr-docker almighty-deploy`; it pulls `origin/main`.
+Edit `/srv/almighty-game/.env` by hand to change secrets, then push to GitHub
+or run the manual deploy.
 
 ## Discord Activity
 

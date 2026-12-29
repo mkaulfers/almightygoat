@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { Maximize2, Moon, Play, Sun, Users } from 'lucide-react'
+import { Play, Users } from 'lucide-react'
 import type { PlayerProfile, WorldSummary } from '../game/profile'
 import { formatPlaneLabel, type GameMode, type PlaneId } from '../game/types'
 import { Leaderboards } from './Leaderboards'
-import { FbButton, FbSegmented, FbSwitch } from './primitives'
+import { FbButton, FbSegmented } from './primitives'
 
 function randomRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -53,7 +53,7 @@ export function TitleOverlay(props: {
   const [joinCode, setJoinCode] = useState(
     props.initialRoom?.startsWith('room-') ? props.initialRoom.slice(5) : '',
   )
-  const [includeBots, setIncludeBots] = useState(false)
+  const [includeBots] = useState(false)
   // The voice channel's room code can arrive after first paint, when Discord sign-in finishes.
   const joinTouched = useRef(props.initialRoom !== undefined)
   useEffect(() => {

@@ -1,24 +1,36 @@
 #!/usr/bin/env bash
-# One-time setup for git push-to-deploy on a Vultr server. Run on your computer:
-#   vultr/setup-git-deploy.sh [SERVER_IP]
-# With a domain that points at the server, set SITE_URL:
+# One-time setup: the Vultr server pulls code only from GitHub, and GitHub
+# Actions deploys to it after the compile/test job passes.
+# Run from your computer:  vultr/setup-git-deploy.sh [SERVER_IP]
+# With a domain that points at the server:
 #   SITE_URL=https://game.example.com vultr/setup-git-deploy.sh SERVER_IP
 #
-# On the server (SSH as root with $SSH_KEY, default ~/.ssh/vultr_debian) it:
-#   - creates the bare repo /srv/git/almighty-game.git (owned by deploy)
-#   - installs the post-receive hook from vultr/post-receive.sh
-#   - creates /srv/almighty-game/.env from your local .env plus APP_ORIGIN and
-#     VITE_SITE_URL, or updates those two lines in an existing .env and rebuilds
-#   - writes /etc/caddy/Caddyfile and reloads Caddy (HTTPS -> 127.0.0.1:3000)
-# On your computer it adds or updates the git remote `vultr` for this server.
+# What it does:
+#   - creates ~/.ssh/almighty_actions (if missing): its .pub goes to the server,
+#     its private key becomes the GitHub secret VULTR_SSH_KEY
+#   - on the server (SSH as root with ~/.ssh/vultr_debian):
+#       * clones https://github.com/samsrose/almightygoat.git into /srv/almighty-game
+#         (or converts the old push-deploy checkout), keeping .env
+#       * installs /usr/local/bin/almighty-deploy (root-owned copy of
+#         vultr/deploy-on-server.sh)
+#       * adds the Actions public key to deploy's authorized_keys with a forced
+#         command, so that key can only run the deploy script
+#       * removes the old push-to-deploy bare repo
+#       * creates or updates /srv/almighty-game/.env (APP_ORIGIN, VITE_SITE_URL)
+#       * writes /etc/caddy/Caddyfile and reloads Caddy
+#   - on your computer: removes the old `vultr` push remote
 # Safe to run again. Run vultr/setup-debian-docker.sh on the server first.
 set -euo pipefail
 
 HOST="${1:-95.179.178.176}"
 KEY="${SSH_KEY:-$HOME/.ssh/vultr_debian}"
+ACTIONS_KEY="${ACTIONS_KEY:-$HOME/.ssh/almighty_actions}"
 SITE="${SITE_URL:-https://$HOST}"
 APP_DIR="/srv/almighty-game"
 BARE_DIR="/srv/git/almighty-game.git"
+DEPLOY_CMD="/usr/local/bin/almighty-deploy"
+REPO_URL="https://github.com/samsrose/almightygoat.git"
+REPO_SLUG="samsrose/almightygoat"
 REMOTE_NAME="${REMOTE_NAME:-vultr}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$HERE")"
@@ -51,6 +63,15 @@ else
 }"
 fi
 
+# SSH key that GitHub Actions uses to trigger the deploy on the server.
+if [ ! -f "$ACTIONS_KEY" ]; then
+  ssh-keygen -t ed25519 -a 100 -N "" -C "github-actions-deploy" -f "$ACTIONS_KEY" -q
+  chmod 600 "$ACTIONS_KEY"
+  chmod 644 "$ACTIONS_KEY.pub"
+  echo "==> Created SSH key for GitHub Actions: $ACTIONS_KEY"
+fi
+ACTIONS_PUB="$(cat "$ACTIONS_KEY.pub")"
+
 # Build the server .env from the local .env (only the variables the server needs).
 if [ ! -f "$ROOT_DIR/.env" ]; then
   echo "Missing $ROOT_DIR/.env. Copy .env.example to .env first." >&2
@@ -70,10 +91,10 @@ ENV_CONTENT="$(
   echo "DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}"
 )"
 ENV_B64="$(printf '%s\n' "$ENV_CONTENT" | base64 | tr -d '\n')"
-HOOK_B64="$(base64 < "$HERE/post-receive.sh" | tr -d '\n')"
+DEPLOY_B64="$(base64 < "$HERE/deploy-on-server.sh" | tr -d '\n')"
 CADDY_B64="$(printf '%s\n' "$CADDY_SITE" | base64 | tr -d '\n')"
 
-echo "==> Setting up git deploy on $HOST ($SITE)"
+echo "==> Setting up GitHub deploy on $HOST ($SITE)"
 "${SSH[@]}" "root@$HOST" "bash -s" <<REMOTE
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -82,17 +103,49 @@ command -v curl >/dev/null || { apt-get update -y >/dev/null && apt-get install 
 command -v docker >/dev/null || { echo "Docker is not installed. Run vultr/setup-debian-docker.sh on the server first."; exit 1; }
 command -v caddy >/dev/null || { echo "Caddy is not installed. Run vultr/setup-debian-docker.sh on the server first."; exit 1; }
 id deploy >/dev/null
-install -d -o deploy -g deploy -m 755 /srv/git "$APP_DIR"
+install -d -o deploy -g deploy -m 755 /srv
 
-# Bare repo + hook
-if [ ! -d "$BARE_DIR" ]; then
-  runuser -u deploy -- git init --bare -b main "$BARE_DIR" >/dev/null
+# 1. Checkout: a clone of the GitHub repo (converts the old push-deploy checkout).
+if [ ! -d "$APP_DIR/.git" ]; then
+  ENV_BACKUP=""
+  if [ -f "$APP_DIR/.env" ]; then
+    ENV_BACKUP="\$(mktemp)"
+    cp -p "$APP_DIR/.env" "\$ENV_BACKUP"
+  fi
+  rm -rf "$APP_DIR"
+  install -d -o deploy -g deploy -m 755 "$APP_DIR"
+  if ! runuser -u deploy -- git clone --quiet --branch main --single-branch "$REPO_URL" "$APP_DIR"; then
+    echo "ERROR: could not clone $REPO_URL. Is the repository public?" >&2
+    exit 1
+  fi
+  if [ -n "\$ENV_BACKUP" ]; then
+    mv "\$ENV_BACKUP" "$APP_DIR/.env"
+    chown deploy:deploy "$APP_DIR/.env"
+    chmod 600 "$APP_DIR/.env"
+  fi
+  echo "    cloned $REPO_URL into $APP_DIR"
+else
+  chown -R deploy:deploy "$APP_DIR/.git"
+  runuser -u deploy -- git -C "$APP_DIR" remote set-url origin "$REPO_URL"
+  echo "    $APP_DIR is already a clone of $REPO_URL"
 fi
-echo '$HOOK_B64' | base64 -d > "$BARE_DIR/hooks/post-receive"
-chown deploy:deploy "$BARE_DIR/hooks/post-receive"
-chmod 755 "$BARE_DIR/hooks/post-receive"
 
-# Server .env: create it, or keep it and only update the two site lines.
+# 2. Deploy script as a root-owned command (the deploy user cannot change it).
+echo '$DEPLOY_B64' | base64 -d > "$DEPLOY_CMD"
+chown root:root "$DEPLOY_CMD"
+chmod 755 "$DEPLOY_CMD"
+
+# 3. Restricted SSH key for GitHub Actions: forced command, no shell, no forwarding.
+install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
+AK=/home/deploy/.ssh/authorized_keys
+touch "\$AK"
+grep -v 'github-actions-deploy\$' "\$AK" > "\$AK.tmp" || true
+printf 'command="%s",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty %s\n' "$DEPLOY_CMD" '$ACTIONS_PUB' >> "\$AK.tmp"
+mv "\$AK.tmp" "\$AK"
+chown deploy:deploy "\$AK"
+chmod 600 "\$AK"
+
+# 4. Server .env: create it, or keep it and only update the two site lines.
 ENV_CHANGED=0
 if [ ! -f "$APP_DIR/.env" ]; then
   echo '$ENV_B64' | base64 -d > "$APP_DIR/.env"
@@ -116,7 +169,14 @@ else
   fi
 fi
 
-# Caddy reverse proxy
+# 5. Remove the old push-to-deploy repo: the server only pulls from GitHub now.
+if [ -d "$BARE_DIR" ]; then
+  rm -rf "$BARE_DIR"
+  echo "    removed old push-to-deploy repo $BARE_DIR"
+fi
+rmdir /srv/git 2>/dev/null || true
+
+# 6. Caddy reverse proxy
 echo '$CADDY_B64' | base64 -d > /etc/caddy/Caddyfile
 caddy fmt --overwrite /etc/caddy/Caddyfile >/dev/null
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
@@ -132,22 +192,22 @@ echo "    caddy serves $SITE_HOST -> 127.0.0.1:3000"
 REMOTE
 
 cd "$ROOT_DIR"
-if [ ! -d .git ]; then
-  git init -b main >/dev/null
-fi
-# The remote uses ssh://deploy@HOST/..., so give git this server's key.
-git config core.sshCommand "ssh -i '$KEY' -o IdentitiesOnly=yes"
-URL="ssh://deploy@$HOST$BARE_DIR"
-if OLD_URL="$(git remote get-url "$REMOTE_NAME" 2>/dev/null)"; then
-  if [ "$OLD_URL" = "$URL" ]; then
-    echo "==> Git remote '$REMOTE_NAME' already points to $URL"
-  else
-    git remote set-url "$REMOTE_NAME" "$URL"
-    echo "==> Updated git remote '$REMOTE_NAME' -> $URL"
+if [ -d .git ]; then
+  if git remote get-url "$REMOTE_NAME" >/dev/null 2>&1; then
+    git remote remove "$REMOTE_NAME"
+    echo "==> Removed git remote '$REMOTE_NAME' (pushes no longer deploy)"
   fi
-else
-  git remote add "$REMOTE_NAME" "$URL"
-  echo "==> Added git remote '$REMOTE_NAME' -> $URL"
+  git config --unset core.sshCommand 2>/dev/null || true
 fi
 
-echo "==> Done. Commit and deploy with:  git push $REMOTE_NAME main"
+echo
+echo "Next steps (one time):"
+echo "  1. Add the Actions key as a repository secret:"
+echo "       gh auth login"
+echo "       gh secret set VULTR_SSH_KEY -R $REPO_SLUG < $ACTIONS_KEY"
+echo "     or on GitHub: Settings > Secrets and variables > Actions > New repository secret"
+echo "     Name: VULTR_SSH_KEY   Value: the full contents of $ACTIONS_KEY"
+echo "  2. Push the workflow to GitHub:   git push origin main"
+echo
+echo "After that, every push to main compiles on GitHub Actions and then deploys to the server."
+echo "Manual deploy (without CI):  ssh vultr-docker almighty-deploy"

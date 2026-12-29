@@ -1,0 +1,67 @@
+# Compile on GitHub, then tell the Vultr server to pull that exact commit.
+#
+# Required repository secret: VULTR_SSH_KEY
+#   = private key of the restricted deploy key (~/.ssh/almighty_actions),
+#     created by vultr/setup-git-deploy.sh. Its public key on the server may
+#     only run /usr/local/bin/almighty-deploy.
+name: Build and deploy to Vultr
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, in push order. Never cancel a deploy that is running.
+concurrency:
+  group: deploy-vultr
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Compile and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Tests
+        run: bun run test
+      - name: Build client and worker
+        run: bun run build
+
+  deploy:
+    name: Deploy to Vultr (server pulls from GitHub)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Pull and deploy the tested commit on the server
+        env:
+          SSH_KEY: ${{ secrets.VULTR_SSH_KEY }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ]; then
+            echo "::error::Repository secret VULTR_SSH_KEY is missing. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/vultr_deploy
+          chmod 600 ~/.ssh/vultr_deploy
+          # Pin the server's ed25519 host key so the key only goes to this server.
+          echo "95.179.178.176 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBKVP+nL+huZf/8AC/sEO9nCoVwrMzJ75Fycfm6zYE7s" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/vultr_deploy \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 \
+            deploy@95.179.178.176 "deploy $TARGET_SHA"
