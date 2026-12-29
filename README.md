@@ -149,10 +149,12 @@ public). Pushing to `main` on GitHub runs `.github/workflows/deploy.yml`:
 2. **deploy**: logs in to the server as `deploy` with a restricted SSH key and
    runs `deploy <commit-sha>`. `/usr/local/bin/almighty-deploy` (a root-owned
    copy of `vultr/deploy-on-server.sh`) then fetches `main` from GitHub, checks
-   that the commit is part of `origin/main`, checks it out in
+   that the commit is the head of `origin/main`, checks it out in
    `/srv/almighty-game`, rebuilds the image with `compose.yaml` and waits until
    the app answers. If the build or start fails, the old container keeps
-   running and the checkout moves back.
+   running and the checkout moves back. If the new container starts but does not
+   answer within 40 s, the deploy exits with a warning and the new checkout
+   stays.
 
 `compose.yaml` runs the container on `127.0.0.1:3000` with a named volume for
 `/data`. There is no push-to-deploy git repo on the server: the only deploy
@@ -187,7 +189,15 @@ or on GitHub: **Settings > Secrets and variables > Actions > New repository
 secret**. Push to `main` to deploy. The workflow pins the server's SSH host
 key, and the repo is public, so the server needs no GitHub credentials. If the
 secret is missing, the deploy job fails with a clear message; the build job
-still runs.
+still runs. Bun is pinned to 1.4.5 in both the workflow and the `Dockerfile`,
+so CI compiles with the same version the image uses.
+
+Anyone who can push to `main` can run code on the server with root-equivalent
+power through Docker (a `Dockerfile` or `compose.yaml` change is built and run
+by the Docker daemon), so turn on branch protection for `main` if other people
+can write to the repo. Editing `vultr/deploy-on-server.sh` in git does not
+change what the SSH key runs: re-run `vultr/setup-git-deploy.sh` to install the
+new copy as `/usr/local/bin/almighty-deploy`.
 
 Caddy serves HTTPS on port 443 and proxies to `127.0.0.1:3000`. With only an IP
 address, Caddy gets a 6-day Let's Encrypt certificate for that IP and renews it

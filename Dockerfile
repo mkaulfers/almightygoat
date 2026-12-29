@@ -1,5 +1,5 @@
 # Adventures of the Almighty - self-hosted container (Vultr-ready)
-FROM oven/bun:1 AS build
+FROM oven/bun:1.4.5 AS build
 WORKDIR /app
 
 # Client build variables (Vite inlines these into the browser bundle at build time).
@@ -18,7 +18,7 @@ RUN bun install --frozen-lockfile
 COPY . .
 RUN bun run build
 
-FROM oven/bun:1
+FROM oven/bun:1.4.5
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000

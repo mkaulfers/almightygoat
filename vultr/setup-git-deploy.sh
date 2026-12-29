@@ -31,7 +31,7 @@ BARE_DIR="/srv/git/almighty-game.git"
 DEPLOY_CMD="/usr/local/bin/almighty-deploy"
 REPO_URL="https://github.com/samsrose/almightygoat.git"
 REPO_SLUG="samsrose/almightygoat"
-REMOTE_NAME="${REMOTE_NAME:-vultr}"
+REMOTE_NAME="vultr"  # old local push remote, removed below
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$HERE")"
 SSH=(ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)

@@ -16,7 +16,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 REPO_URL="https://github.com/samsrose/almightygoat.git"
 BRANCH="main"
 APP_DIR="/srv/almighty-game"
-LOCK_FILE="/tmp/almighty-game-deploy.lock"
+LOCK_FILE="/home/deploy/.cache/almighty-game-deploy.lock"
 
 # Accept only "deploy" or "deploy <40-char commit sha>" as the SSH command.
 TARGET=""
@@ -36,7 +36,8 @@ if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
   fi
 fi
 
-# One deploy at a time.
+# One deploy at a time. The lock lives in deploy's home so other users cannot block it.
+mkdir -p "$(dirname "$LOCK_FILE")"
 exec 9>"$LOCK_FILE"
 flock 9
 
@@ -51,22 +52,21 @@ git remote set-url origin "$REPO_URL"
 echo "==> Fetching $BRANCH from $REPO_URL"
 git fetch --prune origin "$BRANCH"
 
+TIP="$(git rev-parse "origin/$BRANCH")"
 if [ -n "$TARGET" ]; then
-  if ! git cat-file -e "$TARGET^{commit}" 2>/dev/null; then
-    echo "ERROR: commit $TARGET is not on $BRANCH" >&2
-    exit 1
-  fi
-  if ! git merge-base --is-ancestor "$TARGET" "origin/$BRANCH"; then
-    echo "ERROR: commit $TARGET is not part of origin/$BRANCH" >&2
+  # Only the current head of origin/main may be deployed: no rollbacks or replays.
+  if [ "$TARGET" != "$TIP" ]; then
+    echo "ERROR: commit $TARGET is not the head of origin/$BRANCH ($TIP)." >&2
+    echo "Push a new commit to $BRANCH and let GitHub Actions run again." >&2
     exit 1
   fi
   SHA="$TARGET"
 else
-  SHA="$(git rev-parse "origin/$BRANCH")"
+  SHA="$TIP"
 fi
 
-PREV="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
-echo "==> Checking out $SHA (was $PREV)"
+PREV="$(git rev-parse HEAD 2>/dev/null || echo none)"
+echo "==> Checking out $SHA (was $(git rev-parse --short HEAD 2>/dev/null || echo none))"
 git checkout -f -B "$BRANCH" "$SHA"
 # Remove files deleted from the repo. Ignored files (such as .env) stay.
 git clean -fd
@@ -78,22 +78,23 @@ fi
 
 echo "==> Building the image and starting the container"
 if ! docker compose up -d --build --remove-orphans; then
-  echo "ERROR: build or start failed. The old container keeps running; moving the checkout back to $PREV." >&2
+  echo "ERROR: build or start failed. The old container keeps running; moving the checkout back to $(git rev-parse --short "$PREV" 2>/dev/null || echo none)." >&2
   if [ "$PREV" != "none" ]; then
-    git checkout -f "$PREV"
+    git checkout -f -B "$BRANCH" "$PREV"
   fi
   exit 1
 fi
-docker image prune -f >/dev/null
 
 echo "==> Waiting for the app on 127.0.0.1:3000"
 for _ in $(seq 1 20); do
   if curl -fsS -o /dev/null http://127.0.0.1:3000/; then
+    docker image prune -f >/dev/null
     echo "==> Deploy finished: $(git rev-parse --short HEAD) is live"
     exit 0
   fi
   sleep 2
 done
 
-echo "==> WARNING: the app did not answer on 127.0.0.1:3000. Check: docker logs almighty-game" >&2
+echo "==> WARNING: the new container did not answer on 127.0.0.1:3000. Check: docker logs almighty-game" >&2
+echo "    The checkout stays at the new commit $(git rev-parse --short HEAD) to match the running container." >&2
 exit 1
