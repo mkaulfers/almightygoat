@@ -289,6 +289,46 @@ The redirect URI `<APP_ORIGIN>/api/discord/callback` must be listed under
 outside embedded iframes, the title screen shows a **Sign in with Discord**
 link to `/api/discord/login`.
 
+#### Launching from Discord (App Launcher and `/goat`)
+
+Players start the Activity with Discord application commands:
+
+- **App Launcher.** An app with Activities enabled has one Entry Point command
+  (`type: 4`, `PRIMARY_ENTRY_POINT`). Discord creates a default one when
+  Activities are enabled; the server renames and updates it to `launch`
+  ("Launch Adventures of the Almighty") with handler `DISCORD_LAUNCH_ACTIVITY`
+  (`2`), or creates it if missing. When a player picks the app in the App
+  Launcher (the Apps menu of a text channel, or Activities in a voice channel),
+  Discord opens the Activity itself and posts a follow-up message in the
+  channel. This path sends no interaction request to the server.
+- **`/goat` slash command.** A chat command (`type: 1`, `CHAT_INPUT`) for any
+  server channel the app can see. Discord sends the interaction to
+  `POST /api/discord/interactions`. The server checks the Ed25519 signature
+  (`X-Signature-Ed25519` and `X-Signature-Timestamp` over timestamp plus the
+  raw body, using `DISCORD_PUBLIC_KEY`) and answers `LAUNCH_ACTIVITY`
+  (`type: 12`). Discord then opens the Activity for that player in that
+  channel.
+- **Interaction endpoint.** `POST /api/discord/interactions` answers a signed
+  `PING` with `PONG` (`{ "type": 1 }`), which is what the Developer Portal
+  checks when the Interactions Endpoint URL is saved. Missing or wrong
+  signatures get `401`; the route does not use the origin check because
+  Discord posts server-to-server. The endpoint returns `503` while
+  `DISCORD_PUBLIC_KEY` is empty. Other commands get a private hint to use
+  `/goat`.
+
+The client keeps using `@discord/embedded-app-sdk` (`DiscordSDK`, `ready()`,
+`authorize`, `authenticate`). The SDK has no call that opens the App Launcher,
+so the commands above are the launch trigger.
+
+When the server starts with `DISCORD_CLIENT_ID` and `DISCORD_BOT_TOKEN`, it
+runs `syncDiscordCommands` (`src/server/discord-commands.ts`): it lists the
+app's global commands, creates the Entry Point command or patches it to
+handler `2`, and creates `/goat` or updates its description. The result is
+logged as `[discord-commands] App Launcher entry point: ...; /goat: ...`.
+A failed sync (bad token, network error) logs a warning and the server keeps
+running. Global commands can take a few minutes (sometimes up to an hour) to
+appear in Discord.
+
 ### Vultr deployment
 
 The server `.env` (`/srv/almighty-game/.env`) needs:
@@ -299,32 +339,55 @@ The server `.env` (`/srv/almighty-game/.env`) needs:
   Discord proxy origin.
 - `DISCORD_CLIENT_SECRET` — Discord Client Secret, used by `/api/discord/token`
   and `/api/discord/callback`.
+- `DISCORD_PUBLIC_KEY` — Discord Public Key (hex, General Information), used to
+  verify signed `POST /api/discord/interactions` requests.
+- `DISCORD_BOT_TOKEN` — Discord Bot token; at server start it registers the App
+  Launcher entry point command and the `/goat` slash command with Discord.
 - `APP_ORIGIN` — public HTTPS origin (`https://95.179.178.176`). The redirect
   routes build the OAuth `redirect_uri` from it.
 
 `vultr/setup-git-deploy.sh` writes these from your local `.env` (it copies
-`VITE_DISCORD_CLIENT_ID` into both ID variables). After changing the Client ID,
-redeploy (push to `main` or run `ssh vultr-docker almighty-deploy`).
+`VITE_DISCORD_CLIENT_ID` into both ID variables, and adds
+`DISCORD_BOT_TOKEN`/`DISCORD_PUBLIC_KEY` to the server `.env` when those keys
+are missing or empty there, then restarts the container). After changing the Client ID,
+public key or bot token, redeploy (push to `main`, rerun the setup script, or
+run `ssh vultr-docker almighty-deploy`).
 
 ### Discord Developer Portal
 
 1. Create an application (or open the existing one) and note its Client ID and
    Client Secret. Put them in `.env` as shown in `.env.example`.
-2. Under **Activities**, turn on **Embedded App**.
-3. Under **OAuth2 > Redirects**, add
+2. Under **Activities**, turn on **Embedded App**. Discord then creates the
+   default **Launch** Entry Point command that appears in the App Launcher.
+3. Under **General Information**, copy the **Public Key** into `.env` as
+   `DISCORD_PUBLIC_KEY`. Under **Bot**, copy the bot token into `.env` as
+   `DISCORD_BOT_TOKEN` (reset it first only if you do not have it). Keep both
+   on the server only.
+4. Under **OAuth2 > Redirects**, add
    `https://95.179.178.176/api/discord/callback` (replace the host with your
    domain if you use one). This makes the `/api/discord/login` redirect work.
-4. Add a URL Mapping with prefix `/` and target your deployed host without
+5. Deploy, and make sure the server has `DISCORD_PUBLIC_KEY` and
+   `DISCORD_BOT_TOKEN` (push to `main`, then rerun `vultr/setup-git-deploy.sh`
+   with the values in your local `.env`). `docker logs almighty-game` shows
+   `DISCORD_PUBLIC_KEY: set`, `DISCORD_BOT_TOKEN: set` and a
+   `[discord-commands]` line with the command sync result.
+6. Under **General Information > Interactions Endpoint URL**, enter
+   `https://95.179.178.176/api/discord/interactions` and save. Discord sends a
+   signed PING and only saves the URL when the server has the matching
+   `DISCORD_PUBLIC_KEY`.
+7. Add a URL Mapping with prefix `/` and target your deployed host without
    `https://` (for example `game.example.com`; the Vultr IP
    `95.179.178.176` also works if Discord accepts an IP target).
-5. Add the app to your server: open `https://95.179.178.176/api/discord/login`
+8. Add the app to your server: open `https://95.179.178.176/api/discord/login`
    in a browser (or click **Sign in with Discord** on the title screen), pick
-   your server, and approve. The bot joins that server and you return to the
-   game signed in with your Discord name. The portal's Install Link is
-   optional for this.
-6. Launch the Activity from a voice channel's Activities button. The game
-   opens inside Discord and each player's Discord name becomes their
-   character name.
+   your server, and approve. The bot joins that server (with the
+   `applications.commands` scope that `/goat` and the App Launcher need) and
+   you return to the game signed in with your Discord name. The portal's
+   Install Link is optional for this.
+9. Launch the Activity in Discord: open the **App Launcher** in a channel of
+   that server and pick the app (its `launch` entry point), or type `/goat` in
+   a server channel. The game opens inside Discord and each player's Discord
+   name becomes their character name.
 
 Discord embeds the page from `https://<client id>.discordsays.com` inside
 `discord.com`; the server sends `frame-ancestors` for `discord.com` and

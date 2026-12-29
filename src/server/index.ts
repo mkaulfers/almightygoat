@@ -9,9 +9,12 @@
 //   ADMIN_METRICS_SECRET     Optional secret for GET /api/admin/metrics
 //   DISCORD_CLIENT_ID        Discord Activity app id
 //   DISCORD_CLIENT_SECRET    Discord Activity app secret (stays on the server)
+//   DISCORD_BOT_TOKEN        Bot token: registers the App Launcher entry point and /goat at startup
+//   DISCORD_PUBLIC_KEY       App Public Key (hex): verifies signed /api/discord/interactions requests
 
 import { resolve, sep } from 'node:path'
 import { createWorkerApp, type WorkerEnv } from '../worker/index'
+import { syncDiscordCommands } from './discord-commands'
 import { SqliteD1 } from './d1-sqlite'
 import { REALTIME_PATH, RealtimeHub } from './realtime'
 
@@ -74,6 +77,8 @@ const env: WorkerEnv = {
   ADMIN_METRICS_SECRET: process.env.ADMIN_METRICS_SECRET?.trim() || undefined,
   DISCORD_CLIENT_ID: process.env.DISCORD_CLIENT_ID?.trim() || undefined,
   DISCORD_CLIENT_SECRET: process.env.DISCORD_CLIENT_SECRET?.trim() || undefined,
+  DISCORD_BOT_TOKEN: process.env.DISCORD_BOT_TOKEN?.trim() || undefined,
+  DISCORD_PUBLIC_KEY: process.env.DISCORD_PUBLIC_KEY?.trim() || undefined,
   DB: database as unknown as D1Database,
   REALTIME: hub.namespace() as unknown as DurableObjectNamespace,
   ASSETS: createAssets(staticDir) as unknown as Fetcher,
@@ -100,3 +105,36 @@ console.log(`Adventures of the Almighty on http://0.0.0.0:${server.port}`)
 console.log(`Static files: ${staticDir}`)
 console.log(`SQLite: ${dbPath}`)
 console.log(`APP_ORIGIN: ${env.APP_ORIGIN ?? '(not set: loopback HTTP only)'}`)
+console.log(
+  `DISCORD_PUBLIC_KEY: ${env.DISCORD_PUBLIC_KEY ? 'set (interactions endpoint on)' : '(not set: /api/discord/interactions returns 503)'}`,
+)
+console.log(
+  `DISCORD_BOT_TOKEN: ${env.DISCORD_BOT_TOKEN ? 'set' : '(not set: launch commands are not registered)'}`,
+)
+
+// Register/refresh the App Launcher entry point and /goat with Discord. Failures only log a
+// warning; temporary errors (network, 5xx) get two more tries in case Discord is not ready yet.
+if (env.DISCORD_CLIENT_ID && env.DISCORD_BOT_TOKEN) {
+  const applicationId = env.DISCORD_CLIENT_ID
+  const botToken = env.DISCORD_BOT_TOKEN
+  const registerCommands = async (attempt: number): Promise<void> => {
+    try {
+      const result = await syncDiscordCommands({ applicationId, botToken })
+      console.log(
+        `[discord-commands] App Launcher entry point: ${result.entryPoint}; /goat: ${result.launchCommand}`,
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const permanent = / failed \((401|403|404)\)/.test(message)
+      if (attempt < 3 && !permanent) {
+        console.warn(`[discord-commands] Attempt ${attempt} failed, retrying: ${message}`)
+        setTimeout(() => void registerCommands(attempt + 1), attempt * 10_000)
+      } else {
+        console.warn(`[discord-commands] Could not register commands: ${message}`)
+      }
+    }
+  }
+  void registerCommands(1)
+} else {
+  console.log('[discord-commands] Set DISCORD_CLIENT_ID and DISCORD_BOT_TOKEN to register the launch commands.')
+}

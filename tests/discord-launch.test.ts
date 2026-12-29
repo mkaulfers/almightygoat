@@ -1,0 +1,255 @@
+import { describe, expect, test } from 'bun:test'
+import { syncDiscordCommands } from '../src/server/discord-commands'
+import {
+  DISCORD_ENTRY_POINT_COMMAND,
+  DISCORD_LAUNCH_COMMAND,
+} from '../src/worker/discord-interactions'
+import { createWorkerApp, type WorkerEnv } from '../src/worker/index'
+
+const APP_ID = '1585867497284968541'
+const SITE = 'https://95.179.178.176'
+const TIMESTAMP = '1767225600'
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+async function createDiscordKeys() {
+  const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair
+  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))
+  const privateKey = pair.privateKey
+  return {
+    publicKeyHex: toHex(raw),
+    sign: async (message: string) =>
+      toHex(
+        new Uint8Array(
+          await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(message)),
+        ),
+      ),
+  }
+}
+
+function interactionEnv(publicKeyHex: string): WorkerEnv {
+  return {
+    APP_ORIGIN: SITE,
+    DISCORD_CLIENT_ID: APP_ID,
+    DISCORD_PUBLIC_KEY: publicKeyHex,
+    ASSETS: { fetch: async () => new Response('ok') } as unknown as Fetcher,
+  }
+}
+
+async function postInteraction(
+  env: WorkerEnv,
+  body: string,
+  signature?: { signatureHex: string; timestamp: string },
+) {
+  const app = createWorkerApp()
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (signature) {
+    headers['X-Signature-Ed25519'] = signature.signatureHex
+    headers['X-Signature-Timestamp'] = signature.timestamp
+  }
+  // No Origin header, like the requests Discord sends.
+  return app.fetch(new Request(`${SITE}/api/discord/interactions`, { method: 'POST', headers, body }), env)
+}
+
+describe('Discord interactions endpoint (Activity launch)', () => {
+  test('a signed PING returns PONG even without an Origin header', async () => {
+    const keys = await createDiscordKeys()
+    const env = interactionEnv(keys.publicKeyHex)
+    const body = JSON.stringify({ type: 1 })
+    const response = await postInteraction(env, body, {
+      timestamp: TIMESTAMP,
+      signatureHex: await keys.sign(`${TIMESTAMP}${body}`),
+    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ type: 1 })
+    expect(response.headers.get('x-frame-options')).toBeNull()
+  })
+
+  test('missing, tampered or wrong-key signatures get 401', async () => {
+    const keys = await createDiscordKeys()
+    const env = interactionEnv(keys.publicKeyHex)
+    const body = JSON.stringify({ type: 1 })
+
+    const unsigned = await postInteraction(env, body)
+    expect(unsigned.status).toBe(401)
+
+    const signatureHex = await keys.sign(`${TIMESTAMP}${body}`)
+    const flipped = signatureHex.slice(0, 10) + (signatureHex[10] === '0' ? '1' : '0') + signatureHex.slice(11)
+    const tampered = await postInteraction(env, body, { timestamp: TIMESTAMP, signatureHex: flipped })
+    expect(tampered.status).toBe(401)
+
+    const otherKeys = await createDiscordKeys()
+    const wrongKey = await postInteraction(env, body, {
+      timestamp: TIMESTAMP,
+      signatureHex: await otherKeys.sign(`${TIMESTAMP}${body}`),
+    })
+    expect(wrongKey.status).toBe(401)
+
+    const staleTimestamp = await postInteraction(env, body, {
+      timestamp: TIMESTAMP,
+      signatureHex: await keys.sign(`999${body}`),
+    })
+    expect(staleTimestamp.status).toBe(401)
+  })
+
+  test('/goat and the entry point command answer LAUNCH_ACTIVITY (type 12)', async () => {
+    const keys = await createDiscordKeys()
+    const env = interactionEnv(keys.publicKeyHex)
+    const signed = async (payload: unknown) => {
+      const body = JSON.stringify(payload)
+      return postInteraction(env, body, {
+        timestamp: TIMESTAMP,
+        signatureHex: await keys.sign(`${TIMESTAMP}${body}`),
+      })
+    }
+
+    const slash = await signed({ type: 2, data: { id: '1', name: 'goat', type: 1 } })
+    expect(slash.status).toBe(200)
+    expect(await slash.json()).toEqual({ type: 12 })
+
+    const entryPoint = await signed({ type: 2, data: { id: '2', name: 'launch', type: 4 } })
+    expect(entryPoint.status).toBe(200)
+    expect(await entryPoint.json()).toEqual({ type: 12 })
+  })
+
+  test('other commands get a private hint; malformed or unsupported payloads are rejected', async () => {
+    const keys = await createDiscordKeys()
+    const env = interactionEnv(keys.publicKeyHex)
+    const signed = async (body: string) =>
+      postInteraction(env, body, {
+        timestamp: TIMESTAMP,
+        signatureHex: await keys.sign(`${TIMESTAMP}${body}`),
+      })
+
+    const other = await signed(JSON.stringify({ type: 2, data: { id: '3', name: 'other', type: 1 } }))
+    expect(other.status).toBe(200)
+    const hint = (await other.json()) as { type: number; data: { content: string; flags: number } }
+    expect(hint.type).toBe(4)
+    expect(hint.data.flags).toBe(64)
+    expect(hint.data.content).toContain('/goat')
+
+    const component = await signed(JSON.stringify({ type: 3, data: { custom_id: 'x' } }))
+    expect(component.status).toBe(400)
+
+    const notJson = await signed('not json')
+    expect(notJson.status).toBe(400)
+  })
+
+  test('the endpoint answers 503 when DISCORD_PUBLIC_KEY is not set', async () => {
+    const env = interactionEnv('')
+    const response = await postInteraction(env, JSON.stringify({ type: 1 }))
+    expect(response.status).toBe(503)
+  })
+})
+
+interface RecordedCall {
+  method: string
+  url: string
+  authorization: string | null
+  body: unknown
+}
+
+function recordingFetch(handler: (method: string, url: string) => Response | Promise<Response>) {
+  const calls: RecordedCall[] = []
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const method = init?.method ?? 'GET'
+    const headers = new Headers(init?.headers)
+    calls.push({
+      method,
+      url,
+      authorization: headers.get('authorization'),
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
+    })
+    return handler(method, url)
+  }) as typeof fetch
+  return { calls, fetchImpl }
+}
+
+describe('Discord command sync (App Launcher entry point and /goat)', () => {
+  const commandsUrl = `https://discord.com/api/v10/applications/${APP_ID}/commands`
+
+  test('creates the entry point (type 4, handler 2) and /goat when the app has no commands', async () => {
+    const { calls, fetchImpl } = recordingFetch(() => Response.json([]))
+    const result = await syncDiscordCommands({ applicationId: APP_ID, botToken: 'bot-token', fetchImpl })
+
+    expect(result).toEqual({ entryPoint: 'created', launchCommand: 'created' })
+    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      `GET ${commandsUrl}`,
+      `POST ${commandsUrl}`,
+      `POST ${commandsUrl}`,
+    ])
+    expect(calls.every((call) => call.authorization === 'Bot bot-token')).toBe(true)
+    expect(calls[1].body).toEqual({
+      name: 'launch',
+      description: DISCORD_ENTRY_POINT_COMMAND.description,
+      type: 4,
+      handler: 2,
+    })
+    expect(calls[2].body).toEqual({
+      name: 'goat',
+      description: DISCORD_LAUNCH_COMMAND.description,
+      type: 1,
+    })
+  })
+
+  test('updates a customized entry point and a stale /goat description, leaving other commands alone', async () => {
+    const { calls, fetchImpl } = recordingFetch(() =>
+      Response.json([
+        { id: 'entry-1', name: 'Launch', description: 'Launch', type: 4, handler: 1 },
+        { id: 'goat-1', name: 'goat', description: 'Old description', type: 1 },
+        { id: 'help-1', name: 'help', description: 'Help', type: 1 },
+      ]),
+    )
+    const result = await syncDiscordCommands({ applicationId: APP_ID, botToken: 'bot-token', fetchImpl })
+
+    expect(result).toEqual({ entryPoint: 'updated', launchCommand: 'updated' })
+    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      `GET ${commandsUrl}`,
+      `PATCH ${commandsUrl}/entry-1`,
+      `PATCH ${commandsUrl}/goat-1`,
+    ])
+    expect(calls[1].body).toEqual({
+      name: 'launch',
+      description: DISCORD_ENTRY_POINT_COMMAND.description,
+      handler: 2,
+    })
+    expect(calls[2].body).toEqual({
+      name: 'goat',
+      description: DISCORD_LAUNCH_COMMAND.description,
+    })
+  })
+
+  test('does nothing when both commands already match', async () => {
+    const { calls, fetchImpl } = recordingFetch(() =>
+      Response.json([
+        {
+          id: 'entry-1',
+          name: 'launch',
+          description: DISCORD_ENTRY_POINT_COMMAND.description,
+          type: 4,
+          handler: 2,
+        },
+        { id: 'goat-1', name: 'goat', description: DISCORD_LAUNCH_COMMAND.description, type: 1 },
+      ]),
+    )
+    const result = await syncDiscordCommands({ applicationId: APP_ID, botToken: 'bot-token', fetchImpl })
+
+    expect(result).toEqual({ entryPoint: 'unchanged', launchCommand: 'unchanged' })
+    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([`GET ${commandsUrl}`])
+  })
+
+  test('throws with the Discord status when the bot token is rejected', async () => {
+    const { fetchImpl } = recordingFetch(() =>
+      Response.json({ message: '401: Unauthorized', code: 0 }, { status: 401 }),
+    )
+    await expect(
+      syncDiscordCommands({ applicationId: APP_ID, botToken: 'bad-token', fetchImpl }),
+    ).rejects.toThrow('401')
+  })
+})

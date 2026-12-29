@@ -16,7 +16,8 @@
 #       * adds the Actions public key to deploy's authorized_keys with a forced
 #         command, so that key can only run the deploy script
 #       * removes the old push-to-deploy bare repo
-#       * creates or updates /srv/almighty-game/.env (APP_ORIGIN, VITE_SITE_URL)
+#       * creates or updates /srv/almighty-game/.env (APP_ORIGIN, VITE_SITE_URL;
+#         adds DISCORD_BOT_TOKEN / DISCORD_PUBLIC_KEY when they are new and set locally)
 #       * writes /etc/caddy/Caddyfile and reloads Caddy
 #   - on your computer: removes the old `vultr` push remote
 # Safe to run again. Run vultr/setup-debian-docker.sh on the server first.
@@ -77,6 +78,14 @@ if [ ! -f "$ROOT_DIR/.env" ]; then
   echo "Missing $ROOT_DIR/.env. Copy .env.example to .env first." >&2
   exit 1
 fi
+
+# Read one value from the local .env without executing the file.
+env_file_value() {
+  sed -n "s/^$1=//p" "$ROOT_DIR/.env" | tail -n 1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+DISCORD_BOT_TOKEN_VALUE="$(env_file_value DISCORD_BOT_TOKEN)"
+DISCORD_PUBLIC_KEY_VALUE="$(env_file_value DISCORD_PUBLIC_KEY)"
+
 ENV_CONTENT="$(
   set -a
   # shellcheck disable=SC1091
@@ -89,8 +98,12 @@ ENV_CONTENT="$(
   echo "VITE_DISCORD_CLIENT_ID=${VITE_DISCORD_CLIENT_ID:-}"
   echo "DISCORD_CLIENT_ID=${VITE_DISCORD_CLIENT_ID:-}"
   echo "DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}"
+  echo "DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN_VALUE}"
+  echo "DISCORD_PUBLIC_KEY=${DISCORD_PUBLIC_KEY_VALUE}"
 )"
 ENV_B64="$(printf '%s\n' "$ENV_CONTENT" | base64 | tr -d '\n')"
+BOT_TOKEN_B64="$(printf '%s' "$DISCORD_BOT_TOKEN_VALUE" | base64 | tr -d '\n')"
+PUBLIC_KEY_B64="$(printf '%s' "$DISCORD_PUBLIC_KEY_VALUE" | base64 | tr -d '\n')"
 DEPLOY_B64="$(base64 < "$HERE/deploy-on-server.sh" | tr -d '\n')"
 CADDY_B64="$(printf '%s\n' "$CADDY_SITE" | base64 | tr -d '\n')"
 
@@ -158,12 +171,33 @@ else
   sed -i -E "s|^APP_ORIGIN=.*|APP_ORIGIN=$SITE|; s|^VITE_SITE_URL=.*|VITE_SITE_URL=$SITE/|" "$APP_DIR/.env"
   grep -q '^APP_ORIGIN=' "$APP_DIR/.env" || echo "APP_ORIGIN=$SITE" >> "$APP_DIR/.env"
   grep -q '^VITE_SITE_URL=' "$APP_DIR/.env" || echo "VITE_SITE_URL=$SITE/" >> "$APP_DIR/.env"
+  # Fill the Discord launch values from the local .env when the server value is
+  # missing or empty. A non-empty value already on the server is kept.
+  add_env_once() {
+    key="\$1"
+    b64="\$2"
+    [ -n "\$b64" ] || return 0
+    current="\$(grep -m 1 "^\$key=" "$APP_DIR/.env" | cut -d= -f2- || true)"
+    [ -n "\$current" ] && return 0
+    value="\$(printf '%s' "\$b64" | base64 -d)"
+    [ -n "\$value" ] || return 0
+    if grep -q "^\$key=" "$APP_DIR/.env"; then
+      grep -v "^\$key=" "$APP_DIR/.env" > "$APP_DIR/.env.tmp" || true
+      printf '%s=%s\n' "\$key" "\$value" >> "$APP_DIR/.env.tmp"
+      mv "$APP_DIR/.env.tmp" "$APP_DIR/.env"
+    else
+      printf '%s=%s\n' "\$key" "\$value" >> "$APP_DIR/.env"
+    fi
+    echo "    set \$key in $APP_DIR/.env"
+  }
+  add_env_once DISCORD_BOT_TOKEN '$BOT_TOKEN_B64'
+  add_env_once DISCORD_PUBLIC_KEY '$PUBLIC_KEY_B64'
   chown deploy:deploy "$APP_DIR/.env"
   chmod 600 "$APP_DIR/.env"
   AFTER="\$(sha256sum "$APP_DIR/.env" | cut -d' ' -f1)"
   if [ "\$BEFORE" != "\$AFTER" ]; then
     ENV_CHANGED=1
-    echo "    updated APP_ORIGIN and VITE_SITE_URL in $APP_DIR/.env"
+    echo "    updated $APP_DIR/.env"
   else
     echo "    $APP_DIR/.env unchanged"
   fi
@@ -185,7 +219,7 @@ systemctl reload caddy 2>/dev/null || systemctl restart caddy
 
 # A site change alters runtime env and the client bundle, so rebuild if already deployed.
 if [ "\$ENV_CHANGED" = 1 ] && [ -f "$APP_DIR/compose.yaml" ]; then
-  echo "    rebuilding the app with the new site settings"
+  echo "    rebuilding the app with the new environment"
   runuser -u deploy -- bash -c "cd '$APP_DIR' && docker compose up -d --build --remove-orphans"
 fi
 echo "    caddy serves $SITE_HOST -> 127.0.0.1:3000"
