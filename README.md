@@ -131,18 +131,25 @@ On Vultr, create a server, install Docker and Caddy, open ports 80 and 443 in
 the Vultr firewall, and point your domain at the server IP. For Discord
 Activity, set the URL Mapping target to `game.example.com` (no `https://`).
 `vultr/setup-debian-docker.sh` does the base setup on a fresh Debian server:
-Docker, ufw (22/80/443 only), fail2ban, automatic updates, SSH key-only login
-and a non-root `deploy` user.
+Docker, Caddy, ufw (22/80/443 only), fail2ban, automatic updates, SSH key-only
+login and a non-root `deploy` user.
+
+Notes: rooms live in the memory of one container, so run one container for
+live multiplayer. Local check: `bun run build && bun run start`, then open
+`http://127.0.0.1:3000`. The Discord proxy origin still cannot join realtime
+rooms (the socket origin check uses `APP_ORIGIN`).
 
 ### Deploy with git push
 
 `compose.yaml` runs the container on `127.0.0.1:3000` with a named volume for
-`/data`. The server can pull the code itself: push `main` to the `vultr` remote
+`/data`. The server pulls the code itself: push `main` to the `vultr` remote
 and a post-receive hook checks the code out in `/srv/almighty-game`, rebuilds
-the image and restarts the container.
+the image and restarts the container. If the build or start fails, the hook
+resets the checkout to the previous commit and the old container keeps running.
 
-One-time setup, run on your computer (needs SSH root access with the key
-`~/.ssh/vultr_debian`, Caddy on the server, and a local `.env`):
+One-time setup, run on your computer. It needs SSH root access with the key
+`~/.ssh/vultr_debian` (or set `SSH_KEY=...`), Caddy and Docker on the server
+(`vultr/setup-debian-docker.sh` installs them), and a local `.env`:
 
 ```sh
 vultr/setup-git-deploy.sh 203.0.113.10
@@ -152,8 +159,14 @@ SITE_URL=https://game.example.com vultr/setup-git-deploy.sh 203.0.113.10
 
 The script creates the bare repo `/srv/git/almighty-game.git`, installs the hook
 from `vultr/post-receive.sh`, writes `/srv/almighty-game/.env` (a copy of your
-local `.env` plus `APP_ORIGIN` and `VITE_SITE_URL`), writes
-`/etc/caddy/Caddyfile`, and adds the git remote `vultr`. Deploy after that with:
+local `.env` plus `APP_ORIGIN` and `VITE_SITE_URL`, see
+`vultr/server.env.example`), writes `/etc/caddy/Caddyfile`, and adds the git
+remote `vultr` (`ssh://deploy@SERVER/srv/git/almighty-game.git`) with
+`core.sshCommand` set to that key. Running it again for another address updates
+the Caddyfile, the two site lines in the server `.env` and the remote; if the
+site address changed and the app is already deployed, it rebuilds the container.
+
+Deploy with:
 
 ```sh
 git push vultr main
@@ -161,14 +174,10 @@ git push vultr main
 
 The push prints the build log and waits until the app answers. Caddy serves
 HTTPS on port 443 and proxies to `127.0.0.1:3000`. With only an IP address,
-Caddy gets a short-lived Let's Encrypt certificate for that IP. The setup
-script keeps an existing server `.env`; edit it by hand to change secrets or
-`APP_ORIGIN`.
-
-Notes: rooms live in the memory of one container, so run one container for
-live multiplayer. Local check: `bun run build && bun run start`, then open
-`http://127.0.0.1:3000`. The Discord proxy origin still cannot join realtime
-rooms (the socket origin check uses `APP_ORIGIN`).
+Caddy gets a 6-day Let's Encrypt certificate for that IP and renews it
+automatically; keep ports 80 and 443 open so renewal works. Edit the server
+`.env` by hand to change secrets, then push again (or run
+`docker compose up -d --build` in `/srv/almighty-game`).
 
 ## Discord Activity
 

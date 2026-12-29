@@ -15,12 +15,14 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:3000"
-    env_file:
-      - .env
     environment:
       PORT: "3000"
       DATA_DIR: /data
       STATIC_DIR: /app/dist/client
+      APP_ORIGIN: ${APP_ORIGIN:-}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
+      ADMIN_METRICS_SECRET: ${ADMIN_METRICS_SECRET:-}
     volumes:
       - almighty-data:/data
     healthcheck:

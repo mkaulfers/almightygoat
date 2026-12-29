@@ -10,14 +10,16 @@ APP_DIR="/srv/almighty-game"
 LOCK_FILE="/tmp/almighty-game-deploy.lock"
 ZERO="0000000000000000000000000000000000000000"
 
-deploy=0
-while read -r _oldrev newrev refname; do
-  if [ "$refname" = "refs/heads/main" ] && [ "$newrev" != "$ZERO" ]; then
-    deploy=1
+oldrev="$ZERO"
+newrev=""
+while read -r prev new refname; do
+  if [ "$refname" = "refs/heads/main" ]; then
+    oldrev="$prev"
+    newrev="$new"
   fi
 done
 
-if [ "$deploy" -ne 1 ]; then
+if [ -z "$newrev" ] || [ "$newrev" = "$ZERO" ]; then
   echo "Only pushes to main are deployed. Nothing to do."
   exit 0
 fi
@@ -28,8 +30,8 @@ flock 9
 
 echo "==> Deploying main to $APP_DIR"
 git --git-dir="$BARE_DIR" --work-tree="$APP_DIR" checkout -f main
-# Remove files that were deleted from the repo, but keep the server's .env.
-git --git-dir="$BARE_DIR" --work-tree="$APP_DIR" clean -fd -e .env
+# Remove files deleted from the repo. Ignored files (such as .env) stay.
+git --git-dir="$BARE_DIR" --work-tree="$APP_DIR" clean -fd
 
 cd "$APP_DIR"
 if [ ! -f .env ]; then
@@ -38,7 +40,13 @@ if [ ! -f .env ]; then
 fi
 
 echo "==> Building the image and starting the container"
-docker compose up -d --build --remove-orphans
+if ! docker compose up -d --build --remove-orphans; then
+  echo "ERROR: build or start failed. The old container keeps running; resetting the checkout to the previous commit." >&2
+  if [ "$oldrev" != "$ZERO" ]; then
+    git --git-dir="$BARE_DIR" --work-tree="$APP_DIR" checkout -f "$oldrev"
+  fi
+  exit 1
+fi
 docker image prune -f >/dev/null
 
 echo "==> Waiting for the app on 127.0.0.1:3000"

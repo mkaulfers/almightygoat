@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hardens a fresh Debian 12 server and installs Docker Engine.
+# Hardens a fresh Debian server (12 or 13) and installs Docker Engine and Caddy.
 # Run as root over SSH:  ssh root@SERVER 'bash -s' < vultr/setup-debian-docker.sh
 set -euo pipefail
 
@@ -7,12 +7,12 @@ export DEBIAN_FRONTEND=noninteractive
 DEPLOY_USER="deploy"
 ADMIN_KEY="${ADMIN_SSH_PUBKEY:-}"   # optional extra key for the deploy user
 
-echo "==> [1/7] System update"
+echo "==> [1/8] System update"
 apt-get update -y
 apt-get upgrade -y
 apt-get install -y --no-install-recommends ca-certificates curl gnupg ufw fail2ban unattended-upgrades openssh-server sudo
 
-echo "==> [2/7] Install Docker Engine (official Debian repo)"
+echo "==> [2/8] Install Docker Engine (official Debian repo)"
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
 chmod a+r /etc/apt/keyrings/docker.gpg
@@ -23,7 +23,19 @@ apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin do
 systemctl enable --now docker
 docker --version
 
-echo "==> [3/7] Create non-root admin user '$DEPLOY_USER'"
+echo "==> [3/8] Install Caddy (HTTPS reverse proxy)"
+if ! command -v caddy >/dev/null 2>&1; then
+  apt-get install -y --no-install-recommends debian-keyring debian-archive-keyring apt-transport-https
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+  chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
+  apt-get update -y
+  apt-get install -y caddy
+fi
+systemctl enable --now caddy
+caddy version
+
+echo "==> [4/8] Create non-root admin user '$DEPLOY_USER'"
 if ! id "$DEPLOY_USER" >/dev/null 2>&1; then
   useradd -m -s /bin/bash "$DEPLOY_USER"
 fi
@@ -42,7 +54,7 @@ chmod 600 "/home/$DEPLOY_USER/.ssh/authorized_keys"
 echo "$DEPLOY_USER ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-$DEPLOY_USER
 chmod 440 /etc/sudoers.d/90-$DEPLOY_USER
 
-echo "==> [4/7] Firewall (ufw): deny incoming, allow SSH/HTTP/HTTPS"
+echo "==> [5/8] Firewall (ufw): deny incoming, allow SSH/HTTP/HTTPS"
 ufw --force reset >/dev/null
 ufw default deny incoming
 ufw default allow outgoing
@@ -52,7 +64,7 @@ ufw allow 443/tcp comment 'HTTPS'
 ufw --force enable
 ufw status verbose
 
-echo "==> [5/7] SSH hardening"
+echo "==> [6/8] SSH hardening"
 install -d -m 755 /etc/ssh/sshd_config.d
 # Name it 00-* so it wins over cloud-init's 50-cloud-init.conf (sshd keeps the first value).
 cat > /etc/ssh/sshd_config.d/00-hardening.conf <<'EOF'
@@ -72,7 +84,7 @@ EOF
 sshd -t
 systemctl reload ssh || systemctl reload sshd
 
-echo "==> [6/7] Brute-force protection (fail2ban)"
+echo "==> [7/8] Brute-force protection (fail2ban)"
 cat > /etc/fail2ban/jail.d/sshd.local <<'EOF'
 [sshd]
 enabled = true
@@ -84,7 +96,7 @@ EOF
 systemctl enable --now fail2ban
 systemctl restart fail2ban
 
-echo "==> [7/7] Automatic security updates + Docker log limits"
+echo "==> [8/8] Automatic security updates + Docker log limits"
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -102,6 +114,7 @@ systemctl restart docker
 echo "==> Done. Summary:"
 echo "  Debian : $(. /etc/os-release && echo "$PRETTY_NAME")"
 echo "  Docker : $(docker --version)"
+echo "  Caddy  : $(caddy version)"
 echo "  User   : $DEPLOY_USER (sudo + docker groups, key-only login)"
 echo "  SSH    : root=key-only, passwords disabled"
 echo "  ufw    : $(ufw status | head -n1)"
