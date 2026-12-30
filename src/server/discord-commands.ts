@@ -11,9 +11,13 @@ import {
   DISCORD_ENTRY_POINT_COMMAND,
   DISCORD_ENTRY_POINT_HANDLER,
   DISCORD_LAUNCH_COMMAND,
-} from '../discord/commands'
+} from '../discord/commands.ts'
 
 const DISCORD_API = 'https://discord.com/api/v10'
+
+export function discordApplicationId(env: Record<string, string | undefined>): string | undefined {
+  return env.DISCORD_CLIENT_ID?.trim() || env.VITE_DISCORD_CLIENT_ID?.trim() || undefined
+}
 
 interface DiscordApiCommand {
   id: string
@@ -27,14 +31,15 @@ export type DiscordCommandSyncAction = 'created' | 'updated' | 'unchanged'
 
 export interface DiscordCommandSyncResult {
   /** App Launcher entry point command. */
-  entryPoint: DiscordCommandSyncAction
+  entryPoint: DiscordCommandSyncAction | 'skipped'
   /** /goat slash command. */
-  launchCommand: DiscordCommandSyncAction
+  launchCommand: DiscordCommandSyncAction | 'skipped'
 }
 
 export async function syncDiscordCommands(options: {
   applicationId: string
   botToken: string
+  mode?: 'all' | 'entry-point' | 'goat' | 'check-entry-point'
   fetchImpl?: typeof fetch
 }): Promise<DiscordCommandSyncResult> {
   const fetchImpl = options.fetchImpl ?? fetch
@@ -68,11 +73,21 @@ export async function syncDiscordCommands(options: {
   if (!Array.isArray(listed)) throw new Error('Discord API returned an unexpected command list.')
   const existing = listed as DiscordApiCommand[]
 
-  let entryPoint: DiscordCommandSyncAction = 'unchanged'
+  let entryPoint: DiscordCommandSyncResult['entryPoint'] = 'unchanged'
   const entry = existing.find(
     (command) => command && command.type === DISCORD_ENTRY_POINT_COMMAND.type,
   )
-  if (entry) {
+  if (options.mode === 'check-entry-point') {
+    // Discord's default name and description can differ from the project's.
+    if (!entry) throw new Error('No global entry point found. Enable Activities in the Discord Developer Portal.')
+    if (entry.handler !== DISCORD_ENTRY_POINT_HANDLER.DISCORD_LAUNCH_ACTIVITY) {
+      throw new Error('The entry point is configured for the app to handle instead of Discord launching the Activity.')
+    }
+    return { entryPoint, launchCommand: 'skipped' }
+  }
+  if (options.mode === 'goat') {
+    entryPoint = 'skipped'
+  } else if (entry) {
     const matches =
       entry.name === DISCORD_ENTRY_POINT_COMMAND.name &&
       entry.description === DISCORD_ENTRY_POINT_COMMAND.description &&
@@ -86,14 +101,11 @@ export async function syncDiscordCommands(options: {
       entryPoint = 'updated'
     }
   } else {
-    await call('POST', base, {
-      name: DISCORD_ENTRY_POINT_COMMAND.name,
-      description: DISCORD_ENTRY_POINT_COMMAND.description,
-      type: DISCORD_ENTRY_POINT_COMMAND.type,
-      handler: DISCORD_ENTRY_POINT_COMMAND.handler,
-    })
+    await call('POST', base, DISCORD_ENTRY_POINT_COMMAND)
     entryPoint = 'created'
   }
+
+  if (options.mode === 'entry-point') return { entryPoint, launchCommand: 'skipped' }
 
   let launchCommand: DiscordCommandSyncAction = 'unchanged'
   const launch = existing.find(
@@ -111,11 +123,7 @@ export async function syncDiscordCommands(options: {
       launchCommand = 'updated'
     }
   } else {
-    await call('POST', base, {
-      name: DISCORD_LAUNCH_COMMAND.name,
-      description: DISCORD_LAUNCH_COMMAND.description,
-      type: DISCORD_LAUNCH_COMMAND.type,
-    })
+    await call('POST', base, DISCORD_LAUNCH_COMMAND)
     launchCommand = 'created'
   }
 

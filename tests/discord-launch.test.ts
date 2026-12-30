@@ -174,6 +174,65 @@ function recordingFetch(handler: (method: string, url: string) => Response | Pro
 describe('Discord command sync (App Launcher entry point and /goat)', () => {
   const commandsUrl = `https://discord.com/api/v10/applications/${APP_ID}/commands`
 
+  test('uses the local Vite ID unless a server application ID is configured', () => {
+    expect(discordApplicationId({ VITE_DISCORD_CLIENT_ID: APP_ID })).toBe(APP_ID)
+    expect(discordApplicationId({ DISCORD_CLIENT_ID: ' ', VITE_DISCORD_CLIENT_ID: APP_ID })).toBe(APP_ID)
+    expect(discordApplicationId({ DISCORD_CLIENT_ID: ' 123 ', VITE_DISCORD_CLIENT_ID: APP_ID })).toBe('123')
+    expect(discordApplicationId({})).toBeUndefined()
+  })
+
+  test('checks the Discord-created launcher without changing its description or adding /goat', async () => {
+    const { calls, fetchImpl } = recordingFetch(() =>
+      Response.json([{ id: '42', type: 4, name: 'launch', description: 'Launch an activity', handler: 2 }]),
+    )
+    await syncDiscordCommands({ applicationId: APP_ID, botToken: 'test', fetchImpl, mode: 'check-entry-point' })
+    expect(calls.map(({ method, url }) => [method, url])).toEqual([['GET', commandsUrl]])
+  })
+
+  test('a read-only check fails when the direct launcher is missing or app-handled', async () => {
+    for (const commands of [[], [{ id: '42', type: 4, name: 'launch', handler: 1 }]]) {
+      const { calls, fetchImpl } = recordingFetch(() => Response.json(commands))
+      await expect(
+        syncDiscordCommands({ applicationId: APP_ID, botToken: 'test', fetchImpl, mode: 'check-entry-point' }),
+      ).rejects.toThrow(/entry point/i)
+      expect(calls.map(({ method }) => method)).toEqual(['GET'])
+    }
+  })
+
+  test('standalone registration creates only the global Activity entry point', async () => {
+    const { calls, fetchImpl } = recordingFetch(() => Response.json([]))
+    const result = await syncDiscordCommands({
+      applicationId: APP_ID, botToken: 'test', fetchImpl, mode: 'entry-point',
+    })
+    expect(result).toEqual({ entryPoint: 'created', launchCommand: 'skipped' })
+    expect(calls.map(({ method, url }) => [method, url])).toEqual([['GET', commandsUrl], ['POST', commandsUrl]])
+    expect(calls[1].body).toMatchObject({ name: 'launch', type: 4, handler: 2 })
+  })
+
+  test('registering /goat alone does not create a missing entry point', async () => {
+    const { calls, fetchImpl } = recordingFetch(() => Response.json([]))
+    const result = await syncDiscordCommands({
+      applicationId: APP_ID, botToken: 'test', fetchImpl, mode: 'goat',
+    })
+    expect(result).toEqual({ entryPoint: 'skipped', launchCommand: 'created' })
+    expect(calls.map(({ method, url }) => [method, url])).toEqual([['GET', commandsUrl], ['POST', commandsUrl]])
+    expect(calls[1].body).toMatchObject({ name: 'goat', type: 1 })
+  })
+
+  test('updating /goat alone preserves a customized Activity entry point', async () => {
+    const { calls, fetchImpl } = recordingFetch(() => Response.json([
+      { id: 'entry', name: 'play', type: 4, handler: 1 },
+      { id: 'slash', name: 'goat', type: 1, description: 'Old description' },
+    ]))
+    const result = await syncDiscordCommands({
+      applicationId: APP_ID, botToken: 'test', fetchImpl, mode: 'goat',
+    })
+    expect(result).toEqual({ entryPoint: 'skipped', launchCommand: 'updated' })
+    expect(calls.map(({ method, url }) => [method, url])).toEqual([
+      ['GET', commandsUrl], ['PATCH', `${commandsUrl}/slash`],
+    ])
+  })
+
   test('creates the entry point (type 4, handler 2) and /goat when the app has no commands', async () => {
     const { calls, fetchImpl } = recordingFetch(() => Response.json([]))
     const result = await syncDiscordCommands({ applicationId: APP_ID, botToken: 'bot-token', fetchImpl })
